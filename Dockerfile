@@ -18,6 +18,9 @@ RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/gopush-server ./cm
     CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/gopush-up ./cmd/up
 
 FROM debian:trixie-slim
+# public CA roots: Web Push delivers over HTTPS to the browsers' push services (FCM, Apple, ...)
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /out/ /usr/local/bin/
 COPY --from=web /web/dist/ /app/web/
