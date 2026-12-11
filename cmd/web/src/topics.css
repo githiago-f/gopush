@@ -3,3 +3,4 @@
 .bubble strong{display:block;font:700 13px Manrope,'DM Sans',system-ui,sans-serif;margin-bottom:4px;color:#d5efc7}
 .notice .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .warn{border-color:#7a4a2a;background:#231812;margin:18px 0}.warn .eyebrow{color:#ffb86b}.warn h2{font:700 18px Manrope,system-ui,sans-serif;margin:8px 0}.warn a{color:#b2f26e}.warn code{font:12px "DM Mono",ui-monospace,monospace}
+.bubble{position:relative;padding-right:30px}.bubble .del{position:absolute;top:4px;right:4px;background:none;color:#74838b;padding:2px 7px;font-size:15px;line-height:1}.bubble .del:hover{color:#ff8a8a}.section-title .row{display:flex;gap:6px}

@@ -32,6 +32,16 @@ async function syncTopicKeys(topics:Record<string,string>|null){
  finally{db.close()}
 }
 
+// Received notifications are kept in IndexedDB (ciphertext only, decrypted for display)
+// until the user deletes them; the SSE cursor keeps deleted ones from coming back.
+type StoredMessage = Omit<Notification,'plaintext'>
+function openMsgDB():Promise<IDBDatabase>{return new Promise((resolve,reject)=>{const r=indexedDB.open('gopush-messages',1);r.onupgradeneeded=()=>{const st=r.result.createObjectStore('messages',{keyPath:['topic_id','sequence']});st.createIndex('topic','topic_id')};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}
+async function msgTx<T>(mode:IDBTransactionMode,run:(st:IDBObjectStore)=>IDBRequest<T>|void):Promise<T|undefined>{const db=await openMsgDB();try{return await new Promise<T|undefined>((resolve,reject)=>{const tx=db.transaction('messages',mode);const req=run(tx.objectStore('messages'));let out:T|undefined;if(req)req.onsuccess=()=>{out=req.result};tx.oncomplete=()=>resolve(out);tx.onerror=()=>reject(tx.error)})}finally{db.close()}}
+const saveMessage=(m:StoredMessage)=>msgTx('readwrite',st=>{st.put(m)})
+const loadMessages=async(topic:string)=>((await msgTx<StoredMessage[]>('readonly',st=>st.index('topic').getAll(topic)))||[]).sort((a,b)=>a.sequence-b.sequence)
+const deleteMessage=(topic:string,sequence:number)=>msgTx('readwrite',st=>{st.delete([topic,sequence])})
+const clearMessages=(topic:string|null)=>msgTx('readwrite',st=>{if(topic===null){st.clear();return}const r=st.index('topic').openKeyCursor(IDBKeyRange.only(topic));r.onsuccess=()=>{const c=r.result;if(c){st.delete(c.primaryKey);c.continue()}}})
+
 // ---------------------------------------------------------------- API
 async function signedHeaders(method:string,path:string,data:string,identity:Identity,deviceId:string){
  const ts=String(Math.floor(Date.now()/1000)), nonce=b64url(crypto.getRandomValues(new Uint8Array(18)))
@@ -129,7 +139,11 @@ function App(){
   if(!identity||!topic||!activeKey)return
   const controller=new AbortController();let stopped=false
   setNotifications([])
-  const connect=async()=>{while(!stopped){try{
+  const connect=async()=>{
+   const kept=await loadMessages(topic).catch(()=>[] as StoredMessage[])
+   const shown=await Promise.all(kept.map(async m=>({...m,plaintext:await decrypt(activeKey,m.ciphertext).catch(()=>'[cannot decrypt]')})))
+   if(!stopped)setNotifications(shown)
+   while(!stopped){try{
    const stored=getIdentity();let cursor=stored?.lastEvents?.[topic]||0
    const response=await openEvents(topic,identity,cursor,controller.signal)
    if(!response.ok||!response.body)throw Error((await response.text())||`SSE request failed (${response.status})`)
@@ -140,7 +154,8 @@ function App(){
      if(event==='revoked'){setNotice('This device was revoked from the topic');stopped=true;break}
      if(event!=='notification'||!data)continue
      const item=JSON.parse(data) as Omit<Notification,'sequence'|'plaintext'>;const sequence=Number(eventID);if(!Number.isSafeInteger(sequence)||sequence<=cursor)continue
-     const plaintext=await decrypt(activeKey,item.ciphertext).catch(()=> '[cannot decrypt]');setNotifications(previous=>[...previous,{...item,sequence,plaintext}]);cursor=sequence
+     await saveMessage({...item,sequence}).catch(()=>{})
+     const plaintext=await decrypt(activeKey,item.ciphertext).catch(()=> '[cannot decrypt]');setNotifications(previous=>previous.some(p=>p.sequence===sequence)?previous:[...previous,{...item,sequence,plaintext}]);cursor=sequence
      const latest=getIdentity();if(latest){latest.lastEvents={...latest.lastEvents,[topic]:cursor};saveIdentity(latest)}
     }
    }
@@ -155,7 +170,7 @@ function App(){
  const doSend=useMutation({mutationFn:async()=>{if(!identity)throw Error('Set up a device first');const ciphertext=await encrypt(activeKey,message);await call(`/topics/${encodeURIComponent(topic)}/notifications`,'POST',{ciphertext},identity,deviceFor(identity,topic));setMessage('')},onError:fail})
  const doPush=useMutation({mutationFn:async()=>{if(!identity)throw Error('Join a topic first');setNotice(await enablePush(identity,true));setPushState(Notification.permission)},onError:e=>{fail(e);if(pushSupported)setPushState(Notification.permission)}})
  const doUnpush=useMutation({mutationFn:async()=>{await disablePush(identity);setPushState('default');setNotice('Notifications off on this device')},onError:fail})
- const reset=async()=>{if(!confirm('Forget this device? Its keys are deleted from this browser and it leaves every topic.'))return;await disablePush(identity).catch(()=>{});localStorage.removeItem(stateKey);await syncTopicKeys(null).catch(()=>{});setIdentity(null);setNotice('Local identity cleared')}
+ const reset=async()=>{if(!confirm('Forget this device? Its keys are deleted from this browser and it leaves every topic.'))return;await disablePush(identity).catch(()=>{});localStorage.removeItem(stateKey);await syncTopicKeys(null).catch(()=>{});await clearMessages(null).catch(()=>{});setNotifications([]);setIdentity(null);setNotice('Local identity cleared')}
  const pushText=pushState==='unsupported'?(isIOS&&!standalone?'On iPhone, add gopush to the Home Screen (Share → Add to Home Screen) and open it from there.':'This browser cannot receive push notifications.'):pushState==='denied'?'Notifications are blocked for this site: allow them in the browser or app settings.':pushState==='granted'?'This device gets a notification for every new message in your topics, even with the app closed.':'Get a notification for every new message, even with the app closed.'
  const hasTopics=!!identity&&Object.keys(identity.topics).length>0
  return <main><header><div className="brand"><span className="mark">G</span><div><b>gopush</b><small>private notification channels</small></div></div><button className="quiet" onClick={()=>void reset()}>Reset device</button></header>
@@ -167,7 +182,7 @@ function App(){
  <label>Topic ID<input value={topic} onChange={e=>setTopic(e.target.value)} placeholder="team-alerts"/></label><label>Invite code<input value={inviteCode} onChange={e=>setInviteCode(e.target.value)} placeholder="One-time code"/></label><label>Topic key<input value={groupKey} onChange={e=>setGroupKey(e.target.value)} placeholder="Shared by the inviter"/></label><button className="primary" disabled={!topic||!inviteCode||!groupKey||doJoin.isPending} onClick={()=>doJoin.mutate()}>Join topic</button>
  <div className="divider"><span>OR START A NEW TOPIC</span></div><button className="secondary" disabled={!topic||doCreate.isPending||!!identity?.topics[topic]} onClick={()=>doCreate.mutate()}>Create topic “{topic||'…'}”</button>
  {identity&&<div className="device">Device <code>{deviceFor(identity,topic)||'New device'}</code>{hasTopics&&<div className="topic-list"><span>YOUR TOPICS</span>{Object.keys(identity.topics).map(id=><button key={id} className={topic===id?'selected':''} onClick={()=>setTopic(id)}>{id}<span>↗</span></button>)}</div>}</div>}</aside>
- <section className="card conversation"><div className="section-title"><div><span className="eyebrow">02 / TOPIC NOTIFICATIONS</span><h2>{topic||'Choose a topic'}</h2></div><button className="secondary compact" disabled={!identity||!activeKey||doInvite.isPending} onClick={()=>doInvite.mutate()}>Invite a device</button></div><div className="thread">{!activeKey&&<p className="empty">Join or create a topic to view its notifications.</p>}{activeKey&&notifications.length===0&&<p className="empty">No new notifications. New ones appear here and, with notifications on, on your lock screen.</p>}{notifications.map(n=>{const m=parseMessage(n.plaintext||'');return <article className="bubble" key={n.sequence}>{m.title&&<strong>{m.title}</strong>}<p>{m.body}</p><time>{new Date(n.created_at).toLocaleString()}</time></article>})}</div><div className="composer"><input value={message} onChange={e=>setMessage(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&message&&activeKey)doSend.mutate()}} placeholder="Write a topic notification…"/><button className="primary" disabled={!message||!activeKey||doSend.isPending} onClick={()=>doSend.mutate()}>Publish ↗</button></div></section></section>
+ <section className="card conversation"><div className="section-title"><div><span className="eyebrow">02 / TOPIC NOTIFICATIONS</span><h2>{topic||'Choose a topic'}</h2></div><div className="row"><button className="quiet compact" disabled={!activeKey||notifications.length===0} onClick={()=>{if(confirm(`Delete all ${notifications.length} kept messages of “${topic}” from this device?`))void clearMessages(topic).then(()=>setNotifications([]))}}>Clear</button><button className="secondary compact" disabled={!identity||!activeKey||doInvite.isPending} onClick={()=>doInvite.mutate()}>Invite a device</button></div></div><div className="thread">{!activeKey&&<p className="empty">Join or create a topic to view its notifications.</p>}{activeKey&&notifications.length===0&&<p className="empty">No messages kept on this device. New ones appear here and stay until you delete them and, with notifications on, on your lock screen.</p>}{notifications.map(n=>{const m=parseMessage(n.plaintext||'');return <article className="bubble" key={n.sequence}><button className="del" title="Delete from this device" aria-label="Delete message" onClick={()=>void deleteMessage(topic,n.sequence).then(()=>setNotifications(p=>p.filter(x=>x.sequence!==n.sequence)))}>×</button>{m.title&&<strong>{m.title}</strong>}<p>{m.body}</p><time>{new Date(n.created_at).toLocaleString()}</time></article>})}</div><div className="composer"><input value={message} onChange={e=>setMessage(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&message&&activeKey)doSend.mutate()}} placeholder="Write a topic notification…"/><button className="primary" disabled={!message||!activeKey||doSend.isPending} onClick={()=>doSend.mutate()}>Publish ↗</button></div></section></section>
  {(invite||notice)&&<section className="notice"><div><strong>{notice}</strong>{invite&&<textarea readOnly value={invite} onFocus={e=>e.currentTarget.select()}/>}</div><div className="row">{invite&&<button className="secondary" onClick={()=>void navigator.clipboard.writeText(invite)}>Copy link</button>}<button className="quiet" onClick={()=>{setNotice('');setInvite('')}}>Dismiss</button></div></section>}
  <footer><span>Messages are encrypted before leaving this device.</span><span>Ed25519 signatures · AES-256-GCM · Web Push</span></footer></main>
 }
