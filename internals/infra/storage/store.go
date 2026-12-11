@@ -3,12 +3,13 @@ package storage
 import (
 	"log"
 	"os"
+	"path/filepath"
 )
 
 func Exists(path string) bool {
 	if _, err := os.Stat(path); err != nil {
 		if os.IsNotExist(err) {
-			return true
+			return false
 		}
 	}
 
@@ -16,6 +17,9 @@ func Exists(path string) bool {
 }
 
 func Save(path string, data []byte) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		log.Fatalf("Failed to create key directory: %v", err)
+	}
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		log.Fatalf("Failed to save file: %v", err)
 	}

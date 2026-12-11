@@ -4,16 +4,48 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"log"
+	"strings"
 
 	"github.com/githiago-f/gopush/internals/infra/storage"
 )
 
 const KEY_SIZE = 32
 
+func VerifySignature(
+	pub, sig string,
+	method, path, timestamp, nonce string,
+	body []byte,
+) bool {
+	publicKey, err := base64.StdEncoding.DecodeString(pub)
+	if err != nil || len(publicKey) != ed25519.PublicKeySize {
+		return false
+	}
+
+	signature, err := base64.StdEncoding.DecodeString(sig)
+	if err != nil || len(signature) != ed25519.SignatureSize {
+		return false
+	}
+
+	canonical := strings.Join([]string{
+		strings.ToUpper(method),
+		path,
+		timestamp,
+		nonce,
+		string(body),
+	}, "\n")
+
+	return ed25519.Verify(
+		ed25519.PublicKey(publicKey),
+		[]byte(canonical),
+		signature,
+	)
+}
 func ReadKey(path string) *[32]byte {
 	data := storage.Read(path)
 	if len(data) >= KEY_SIZE {
@@ -24,6 +56,17 @@ func ReadKey(path string) *[32]byte {
 	copy(key[:], data)
 
 	return key
+}
+
+func GenerateAccessCode() string {
+	data := make([]byte, KEY_SIZE)
+
+	if _, err := rand.Read(data); err != nil {
+		log.Fatalf("Failed to create group key: %v", err)
+		return ""
+	}
+
+	return base64.RawURLEncoding.EncodeToString(data)
 }
 
 func GroupKey(path string) {
@@ -97,6 +140,23 @@ func EncryptMessage(key []byte, message, output string) []byte {
 	payload := append(nonce, ciphertext...)
 
 	return payload
+}
+
+func DecryptMessage(key, payload []byte) (string, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	if len(payload) < gcm.NonceSize() {
+		return "", errors.New("ciphertext is too short")
+	}
+	nonce, ciphertext := payload[:gcm.NonceSize()], payload[gcm.NonceSize():]
+	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
+	return string(plain), err
 }
 
 func KeyGen() ([]byte, []byte) {

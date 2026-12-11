@@ -1,13 +1,39 @@
 package config
 
+import (
+	"log"
+
+	"github.com/spf13/viper"
+)
+
 type Config struct {
 	Port     string   `mapstructure:"port"`
 	Latest   string   `mapstructure:"latest"`
 	Versions []string `mapstructure:"versions"`
 
-	DbFile              string `mapstructure:"db.file-path"`
-	DbMigrationsPath    string `mapstructure:"db.migrations-path"`
-	DbMigrationsVersion uint   `mapstructure:"db.migrations-version"`
+	DB struct {
+		File              string `mapstructure:"file_path"`
+		MigrationsPath    string `mapstructure:"migrations_path"`
+		MigrationsVersion uint   `mapstructure:"migrations_version"`
+	} `mapstructure:"db"`
 
 	DSS string `mapstructure:"ee2e.domain-separation-string"`
+}
+
+var MainConfig Config
+
+func init() {
+	viper.SetConfigType("toml")
+	viper.AddConfigPath(".")
+	viper.SetConfigName(".conf")
+
+	if err := viper.ReadInConfig(); err != nil {
+		log.Printf("SERVERERROR at loading service configuration %v, loading defaults", err)
+	}
+
+	if err := viper.Unmarshal(&MainConfig); err != nil {
+		log.Printf("SERVERERROR error unmarshalling file %v", err)
+	}
+
+	log.Printf("Loaded configuration from toml")
 }

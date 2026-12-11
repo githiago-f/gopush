@@ -5,40 +5,32 @@ import (
 
 	"github.com/githiago-f/gopush/internals/app/config"
 	"github.com/githiago-f/gopush/internals/app/http/router"
+	"github.com/go-playground/validator/v10"
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/cors"
 	"github.com/gofiber/fiber/v3/middleware/recover"
-	"github.com/spf13/viper"
 )
 
-var cfg config.Config
+type structValidator struct {
+	validate *validator.Validate
+}
 
-func loadConfig() {
-	viper.SetConfigType("toml")
-	viper.AddConfigPath(".")
-	viper.SetConfigName(".conf")
-
-	if err := viper.ReadInConfig(); err != nil {
-		log.Printf("SERVERERROR at loading service configuration %v, loading defaults", err)
-	}
-
-	if err := viper.Unmarshal(&cfg); err != nil {
-		log.Printf("SERVERERROR error unmarshalling file %v", err)
-	}
-
-	log.Printf("Loaded configuration from toml")
+func (v *structValidator) Validate(out any) error {
+	return v.validate.Struct(out)
 }
 
 func main() {
 	log.SetFlags(log.LstdFlags)
-	log.SetPrefix("[gopush] ")
 
-	loadConfig()
-	app := fiber.New()
+	app := fiber.New(fiber.Config{
+		StructValidator: &structValidator{validate: validator.New()},
+	})
 
 	app.Use(recover.New())
+	app.Use(cors.New(cors.Config{AllowOrigins: []string{"*"}, AllowMethods: []string{"GET", "POST", "OPTIONS"}, AllowHeaders: []string{"Content-Type", "X-Signature", "X-Signature-Timestamp", "X-Signature-Nonce", "X-Device-ID", "Last-Event-ID"}}))
 
 	api := app.Group("/api")
 	router.Init(api)
 
-	log.Fatal(app.Listen(":" + cfg.Port))
+	log.Fatal(app.Listen(":" + config.MainConfig.Port))
 }

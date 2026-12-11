@@ -5,31 +5,26 @@ import (
 	"log"
 
 	"github.com/githiago-f/gopush/internals/app/config"
-	"github.com/golang-migrate/migrate/v4"
-	"github.com/golang-migrate/migrate/v4/database/sqlite3"
-	_ "modernc.org/sqlite"
+	_ "github.com/mattn/go-sqlite3"
 )
 
-func New(cnf config.Config) (*sql.DB, error) {
-	db, err := sql.Open("sqlite3", cnf.DbFile)
+func New() *sql.DB {
+	db, err := sql.Open("sqlite3", config.MainConfig.DB.File)
 	if err != nil {
 		log.Fatalf("Failed to open DB file: %v", err)
 	}
 
-	inst, err := sqlite3.WithInstance(db, &sqlite3.Config{})
-	if err != nil {
-		log.Fatalf("Failed to initialize db instance: %v", err)
+	db.SetMaxIdleConns(1)
+	db.SetMaxOpenConns(1)
+
+	if err := db.Ping(); err != nil {
+		db.Close()
+		log.Fatalf("Failed to ping database: %v", err)
+	}
+	if _, err := db.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+		db.Close()
+		log.Fatalf("Failed to enable SQLite foreign keys: %v", err)
 	}
 
-	m, err := migrate.NewWithDatabaseInstance(cnf.DbMigrationsPath, "sqlite3", inst)
-	if err != nil {
-		log.Fatalf("Failed to initialize migrations with error: %v", err)
-	}
-
-	err = m.Migrate(cnf.DbMigrationsVersion)
-	if err != nil {
-		log.Fatalf("Failed to migrate to version %d : %v", cnf.DbMigrationsVersion, err)
-	}
-
-	return db, nil
+	return db
 }

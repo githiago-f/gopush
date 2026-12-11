@@ -1,0 +1,187 @@
+openapi: 3.0.3
+info:
+  title: GoPush Topic Notification API
+  version: 1.0.0
+  description: Clients publish encrypted notifications to topics. Authorized devices consume each topic through SSE and resume with Last-Event-ID.
+servers:
+  - url: http://localhost:8080/api
+components:
+  parameters:
+    TopicId:
+      in: path
+      name: topicId
+      required: true
+      schema: { type: string }
+    LastEventId:
+      in: header
+      name: Last-Event-ID
+      required: false
+      description: Last topic-local event sequence received. The stream resumes strictly after this value.
+      schema: { type: integer, minimum: 0 }
+    DeviceId:
+      in: header
+      name: X-Device-ID
+      required: true
+      schema: { type: string }
+    SignatureTimestamp:
+      in: header
+      name: X-Signature-Timestamp
+      required: true
+      schema: { type: integer, format: int64 }
+    SignatureNonce:
+      in: header
+      name: X-Signature-Nonce
+      required: true
+      schema: { type: string }
+  schemas:
+    Error:
+      type: object
+      properties: { errors: { type: string } }
+    CreateTopic:
+      type: object
+      required: [id, owner_public_key]
+      properties:
+        id: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' }
+        owner_public_key: { type: string, description: Base64 Ed25519 public key }
+    Topic:
+      type: object
+      properties:
+        id: { type: string }
+        device_id: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Invite:
+      type: object
+      properties:
+        access_code: { type: string }
+        expires_at: { type: string, format: date-time }
+    RegisterDevice:
+      type: object
+      required: [access_code, public_key]
+      properties:
+        access_code: { type: string }
+        public_key: { type: string, description: Base64 Ed25519 public key }
+    Device:
+      type: object
+      properties:
+        id: { type: string }
+        topic_id: { type: string }
+        public_key: { type: string }
+        created_at: { type: string, format: date-time }
+        revoked_at: { type: string, format: date-time, nullable: true }
+    PublishNotification:
+      type: object
+      required: [ciphertext]
+      properties:
+        ciphertext: { type: string, description: Base64url encoded AES-GCM nonce and ciphertext }
+    Published:
+      type: object
+      properties:
+        id: { type: string }
+        topic_id: { type: string }
+    Notification:
+      type: object
+      properties:
+        id: { type: string }
+        topic_id: { type: string }
+        sender_device_id: { type: string }
+        ciphertext: { type: string }
+        created_at: { type: string, format: date-time }
+  securitySchemes:
+    DeviceSignature:
+      type: apiKey
+      in: header
+      name: X-Signature
+security: []
+paths:
+  /topics:
+    post:
+      operationId: createTopic
+      summary: Create a topic and register its first device
+      description: Sign METHOD, path, timestamp, nonce and exact body separated by newlines. Timestamp tolerance is five minutes and a nonce may be used once.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateTopic' }
+      responses:
+        '201':
+          description: Topic created
+          content: { application/json: { schema: { $ref: '#/components/schemas/Topic' } } }
+        '400': { description: Invalid request }
+        '403': { description: Invalid signature }
+        '409': { description: Topic already exists or could not be created }
+  /topics/{topicId}/invites:
+    post:
+      operationId: createInvite
+      summary: Create a one-time invite for a device
+      description: Requires an active topic device ID and a valid Ed25519 signature. Invite codes expire after 15 minutes.
+      parameters:
+        - { $ref: '#/components/parameters/TopicId' }
+        - { $ref: '#/components/parameters/DeviceId' }
+        - { $ref: '#/components/parameters/SignatureTimestamp' }
+        - { $ref: '#/components/parameters/SignatureNonce' }
+      security: [ { DeviceSignature: [] } ]
+      responses:
+        '201':
+          description: Invite created
+          content: { application/json: { schema: { $ref: '#/components/schemas/Invite' } } }
+        '401': { description: Unknown or revoked device }
+        '403': { description: Invalid signature }
+  /topics/{topicId}/devices:
+    post:
+      operationId: acceptInvite
+      summary: Accept an invite and register a device
+      parameters: [ { $ref: '#/components/parameters/TopicId' } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/RegisterDevice' } } }
+      responses:
+        '201':
+          description: Device registered
+          content: { application/json: { schema: { $ref: '#/components/schemas/Device' } } }
+        '400': { description: Invalid registration request }
+        '403': { description: "Invite is invalid, expired, consumed, or its creator was revoked" }
+  /topics/{topicId}/notifications:
+    post:
+      operationId: publishNotification
+      summary: Publish an encrypted notification to a topic
+      parameters:
+        - { $ref: '#/components/parameters/TopicId' }
+        - { $ref: '#/components/parameters/DeviceId' }
+        - { $ref: '#/components/parameters/SignatureTimestamp' }
+        - { $ref: '#/components/parameters/SignatureNonce' }
+      security: [ { DeviceSignature: [] } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/PublishNotification' } } }
+      responses:
+        '202':
+          description: Notification queued on the topic
+          content: { application/json: { schema: { $ref: '#/components/schemas/Published' } } }
+        '400': { description: Invalid ciphertext }
+        '401': { description: Unknown or revoked device }
+        '403': { description: Invalid signature }
+  /topics/{topicId}/events:
+    get:
+      operationId: readTopicEvents
+      summary: Read topic notifications over SSE
+      description: Returns text/event-stream events named notification. Each SSE id is a topic-local increasing sequence. Reconnect with Last-Event-ID to receive only later notifications. Set once=true to receive pending events and close, useful for tests and short polls.
+      parameters:
+        - { $ref: '#/components/parameters/TopicId' }
+        - { $ref: '#/components/parameters/LastEventId' }
+        - { $ref: '#/components/parameters/DeviceId' }
+        - { $ref: '#/components/parameters/SignatureTimestamp' }
+        - { $ref: '#/components/parameters/SignatureNonce' }
+        - in: query
+          name: once
+          required: false
+          schema: { type: boolean, default: false }
+      security: [ { DeviceSignature: [] } ]
+      responses:
+        '200':
+          description: Server-Sent Events stream
+          content: { text/event-stream: { schema: { type: string }, example: "id: 1\nevent: notification\ndata: {\"ciphertext\":\"...\"}\n\n" } }
+        '400': { description: Invalid Last-Event-ID }
+        '401': { description: Unknown or revoked device }
+        '403': { description: Invalid signature }

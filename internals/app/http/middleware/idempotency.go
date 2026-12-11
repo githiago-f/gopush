@@ -13,7 +13,7 @@ func Idempotency(c fiber.Ctx) error {
 		return c.SendString("Idempotency is required")
 	}
 
-	log.Print("Key loaded correctly = %s", key)
+	log.Printf("Key loaded correctly = %s", key)
 
 	return c.Next()
 }

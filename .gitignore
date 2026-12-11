@@ -1,0 +1,4 @@
+cmd/web/node_modules/
+cmd/web/dist/
+cmd/web/tsconfig.tsbuildinfo
+docs/.lazyapi/
