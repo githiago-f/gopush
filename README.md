@@ -29,6 +29,15 @@ go run ./cmd/server
 
 The API listens on port `8080` by default. The OpenAPI contract is in [`docs/gopush.openapi.yml`](docs/gopush.openapi.yml).
 
+## Docker
+
+```sh
+docker build -t gopush .
+docker run -p 8080:8080 -v gopush-data:/data gopush
+```
+
+The image runs migrations on start, stores the database in `/data/gopush.db`, and serves the web client at `/` (same origin as `/api`; set `web_dir` in `.conf` to do the same outside Docker). The home-lab stack in `dev-environment-setup` builds this image from `~/projects/gopush` and publishes it at `https://push.lab.home.arpa`.
+
 ## CLI
 
 ```sh

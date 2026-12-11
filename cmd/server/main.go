@@ -9,6 +9,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/cors"
 	"github.com/gofiber/fiber/v3/middleware/recover"
+	"github.com/gofiber/fiber/v3/middleware/static"
 )
 
 type structValidator struct {
@@ -31,6 +32,12 @@ func main() {
 
 	api := app.Group("/api")
 	router.Init(api)
+
+	// same origin as the API: the web client calls location.origin + /api by default
+	if dir := config.MainConfig.WebDir; dir != "" {
+		log.Printf("Serving web client from %s", dir)
+		app.Get("/*", static.New(dir))
+	}
 
 	log.Fatal(app.Listen(":" + config.MainConfig.Port))
 }

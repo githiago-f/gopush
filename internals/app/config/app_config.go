@@ -10,6 +10,8 @@ type Config struct {
 	Port     string   `mapstructure:"port"`
 	Latest   string   `mapstructure:"latest"`
 	Versions []string `mapstructure:"versions"`
+	// WebDir, when set, is the built web client (cmd/web/dist) served at "/".
+	WebDir string `mapstructure:"web_dir"`
 
 	DB struct {
 		File              string `mapstructure:"file_path"`
