@@ -29,7 +29,7 @@ npm install
 npm run dev
 ```
 
-Vite serves the UI and proxies `/api` requests to `http://localhost:8080`. The web client also accepts an API server URL in its header. For a separate web origin, the server enables CORS for the signed API headers.
+Vite serves the UI and proxies `/api` requests to `http://localhost:8080`. The web client always calls its own origin; the server sends no CORS headers.
 
 Each topic uses a random AES-256-GCM key. The web client stores its private Ed25519 key, topic keys, and SSE cursors in browser local storage; the CLI stores them with mode `0600` under `~/.gopush`. Invites transfer the topic key separately from server authorization.
 

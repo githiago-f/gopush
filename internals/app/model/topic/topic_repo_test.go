@@ -28,7 +28,7 @@ func openMigratedTestDB(t *testing.T) *sql.DB {
 	if _, err := db.Exec(`INSERT INTO topics(id, owner_public_key) VALUES('legacy-topic', 'legacy-key')`); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"3_create_topic_dev.up.sql", "4_create_topic_notifications.up.sql", "5_create_request_nonces.up.sql"} {
+	for _, name := range []string{"3_create_topic_dev.up.sql", "4_create_topic_notifications.up.sql", "5_create_request_nonces.up.sql", "6_create_push_subscriptions.up.sql"} {
 		applySQLFile(t, db, filepath.Join(root, "migrations", name))
 	}
 	return db
@@ -65,7 +65,7 @@ func TestMigrationsUpgradeLegacyTopicsAndRollback(t *testing.T) {
 
 	_, source, _, _ := runtime.Caller(0)
 	root := filepath.Clean(filepath.Join(filepath.Dir(source), "../../../../migrations"))
-	for _, name := range []string{"5_create_request_nonces.down.sql", "4_create_topic_notifications.down.sql", "3_create_topic_dev.down.sql", "2_update_topic.down.sql", "1_create_topic.down.sql"} {
+	for _, name := range []string{"6_create_push_subscriptions.down.sql", "5_create_request_nonces.down.sql", "4_create_topic_notifications.down.sql", "3_create_topic_dev.down.sql", "2_update_topic.down.sql", "1_create_topic.down.sql"} {
 		applySQLFile(t, db, filepath.Join(root, name))
 	}
 }
@@ -124,7 +124,7 @@ func TestNotificationCursorReturnsOnlyLaterTopicEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, item := range []struct{ id, body string }{{"n1", "opaque-one"}, {"n2", "opaque-two"}} {
-		if err := repo.PublishNotification(ctx, item.id, "events-topic", "publisher", item.body); err != nil {
+		if _, err := repo.PublishNotification(ctx, item.id, "events-topic", "publisher", item.body); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -141,7 +141,7 @@ func TestNotificationCursorReturnsOnlyLaterTopicEvents(t *testing.T) {
 	if err := repo.RevokeDevice(ctx, "publisher"); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.PublishNotification(ctx, "n3", "events-topic", "publisher", "blocked"); err != ErrDeviceNotFound {
+	if _, err := repo.PublishNotification(ctx, "n3", "events-topic", "publisher", "blocked"); err != ErrDeviceNotFound {
 		t.Fatalf("expected revoked publisher to be rejected, got %v", err)
 	}
 }

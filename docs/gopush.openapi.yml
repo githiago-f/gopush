@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: GoPush Topic Notification API
   version: 1.0.0
-  description: Clients publish encrypted notifications to topics. Authorized devices consume each topic through SSE and resume with Last-Event-ID.
+  description: Clients publish encrypted notifications to topics. Authorized devices consume each topic through SSE and resume with Last-Event-ID, or register a browser Web Push subscription to be woken with the notification's ciphertext.
 servers:
   - url: http://localhost:8080/api
 components:
@@ -79,6 +79,33 @@ components:
       properties:
         id: { type: string }
         topic_id: { type: string }
+        sequence: { type: integer, format: int64, description: Topic-local sequence (the SSE id) }
+    VapidPublicKey:
+      type: object
+      properties:
+        public_key: { type: string, description: Base64url VAPID application server key (uncompressed P-256 point) }
+    PushSubscription:
+      type: object
+      required: [endpoint, keys]
+      description: PushSubscription.toJSON() from the browser. The endpoint must be an https URL of a known push service (Google FCM, Apple, Mozilla, Microsoft).
+      properties:
+        endpoint: { type: string, format: uri }
+        keys:
+          type: object
+          required: [p256dh, auth]
+          properties:
+            p256dh: { type: string, description: Base64url uncompressed P-256 public key }
+            auth: { type: string, description: Base64url 16-byte auth secret }
+    PushSubscribed:
+      type: object
+      properties:
+        topic_id: { type: string }
+        device_id: { type: string }
+    DeletePushSubscription:
+      type: object
+      required: [endpoint]
+      properties:
+        endpoint: { type: string, format: uri }
     Notification:
       type: object
       properties:
@@ -162,6 +189,7 @@ paths:
         '400': { description: Invalid ciphertext }
         '401': { description: Unknown or revoked device }
         '403': { description: Invalid signature }
+        '413': { description: Notification is too large }
   /topics/{topicId}/events:
     get:
       operationId: readTopicEvents
@@ -183,5 +211,54 @@ paths:
           description: Server-Sent Events stream
           content: { text/event-stream: { schema: { type: string }, example: "id: 1\nevent: notification\ndata: {\"ciphertext\":\"...\"}\n\n" } }
         '400': { description: Invalid Last-Event-ID }
+        '401': { description: Unknown or revoked device }
+        '403': { description: Invalid signature }
+  /push/vapid-public-key:
+    get:
+      operationId: getVapidPublicKey
+      summary: The Web Push application server key browsers subscribe with
+      responses:
+        '200':
+          description: VAPID public key
+          content: { application/json: { schema: { $ref: '#/components/schemas/VapidPublicKey' } } }
+        '503': { description: Web Push is not configured }
+  /topics/{topicId}/push-subscriptions:
+    post:
+      operationId: subscribePush
+      summary: Register (or refresh) this device's browser push subscription for the topic
+      description: 'Every later notification on the topic is pushed to the subscription (except the sender''s own) with the payload {"v":1,"topic":..., "seq":..., "ciphertext":...}, encrypted for the browser with RFC 8291. The ciphertext is left out when it would not fit in one push message. At most 10 subscriptions per device.'
+      parameters:
+        - { $ref: '#/components/parameters/TopicId' }
+        - { $ref: '#/components/parameters/DeviceId' }
+        - { $ref: '#/components/parameters/SignatureTimestamp' }
+        - { $ref: '#/components/parameters/SignatureNonce' }
+      security: [ { DeviceSignature: [] } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/PushSubscription' } } }
+      responses:
+        '201':
+          description: Subscription stored
+          content: { application/json: { schema: { $ref: '#/components/schemas/PushSubscribed' } } }
+        '400': { description: 'Endpoint is not a known push service, or invalid keys' }
+        '401': { description: Unknown or revoked device }
+        '403': { description: Invalid signature }
+        '409': { description: Too many push subscriptions for this device }
+        '503': { description: Web Push is not configured }
+    delete:
+      operationId: unsubscribePush
+      summary: Remove one of this device's push subscriptions
+      parameters:
+        - { $ref: '#/components/parameters/TopicId' }
+        - { $ref: '#/components/parameters/DeviceId' }
+        - { $ref: '#/components/parameters/SignatureTimestamp' }
+        - { $ref: '#/components/parameters/SignatureNonce' }
+      security: [ { DeviceSignature: [] } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/DeletePushSubscription' } } }
+      responses:
+        '204': { description: Removed (or was not there) }
+        '400': { description: Invalid body }
         '401': { description: Unknown or revoked device }
         '403': { description: Invalid signature }

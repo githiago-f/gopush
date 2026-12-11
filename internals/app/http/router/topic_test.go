@@ -31,7 +31,7 @@ func newRouterTestDB(t *testing.T) *sql.DB {
 	}
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
-	for _, name := range []string{"1_create_topic.up.sql", "2_update_topic.up.sql", "3_create_topic_dev.up.sql", "4_create_topic_notifications.up.sql", "5_create_request_nonces.up.sql"} {
+	for _, name := range []string{"1_create_topic.up.sql", "2_update_topic.up.sql", "3_create_topic_dev.up.sql", "4_create_topic_notifications.up.sql", "5_create_request_nonces.up.sql", "6_create_push_subscriptions.up.sql"} {
 		body, err := os.ReadFile(filepath.Join(root, "migrations", name))
 		if err != nil {
 			t.Fatal(err)
@@ -58,7 +58,7 @@ func TestSSEResumesAfterLastEventID(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, item := range []struct{ id, payload string }{{"event-1", "cipher-one"}, {"event-2", "cipher-two"}, {"event-3", "cipher-three"}} {
-		if err := topicRepo.PublishNotification(t.Context(), item.id, created.ID, created.DeviceID, item.payload); err != nil {
+		if _, err := topicRepo.PublishNotification(t.Context(), item.id, created.ID, created.DeviceID, item.payload); err != nil {
 			t.Fatal(err)
 		}
 	}

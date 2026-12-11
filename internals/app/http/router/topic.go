@@ -22,6 +22,10 @@ import (
 )
 
 var topicRepo = topic.NewRepository(db.New())
+
+// maxCiphertextLen bounds one notification (base64url of nonce + ciphertext + tag).
+const maxCiphertextLen = 64 << 10
+
 var topicIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 type Signature struct {
@@ -121,11 +125,18 @@ func publishNotification(c fiber.Ctx) error {
 	if _, err := base64.RawURLEncoding.DecodeString(req.Ciphertext); err != nil {
 		return c.Status(400).JSON(fiber.Map{"errors": "Notification ciphertext must be base64url"})
 	}
+	if len(req.Ciphertext) > maxCiphertextLen {
+		return c.Status(413).JSON(fiber.Map{"errors": "Notification is too large"})
+	}
 	id := uuid.NewString()
-	if err := topicRepo.PublishNotification(c.Context(), id, topicID, device.ID, req.Ciphertext); err != nil {
+	sequence, err := topicRepo.PublishNotification(c.Context(), id, topicID, device.ID, req.Ciphertext)
+	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"errors": "Could not publish notification"})
 	}
-	return c.Status(202).JSON(fiber.Map{"id": id, "topic_id": topicID})
+	if pushNotifier != nil {
+		pushNotifier.Notify(topicID, device.ID, sequence, req.Ciphertext)
+	}
+	return c.Status(202).JSON(fiber.Map{"id": id, "topic_id": topicID, "sequence": sequence})
 }
 
 func streamNotifications(c fiber.Ctx) error {

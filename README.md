@@ -9,6 +9,7 @@ GoPush is an end-to-end encrypted notification relay. Publishers send notificati
 3. The joining device redeems the invite with its own public key.
 4. A publisher encrypts a notification locally and posts it to the topic.
 5. Devices read the topic's SSE stream. They send `Last-Event-ID` when reconnecting, so the server resumes after that topic sequence. Clients persist the cursor locally.
+6. Browsers can also register a Web Push subscription per topic device. Each new notification is then pushed to them (not to the sender) with its ciphertext, so the phone shows it with the app closed; the service worker decrypts it with the topic key kept on the device.
 
 The invite authorizes device membership. The topic's AES-256-GCM key is shared separately with the invitee through a trusted channel; it is never sent in the registration request. Every authenticated write and SSE connection is signed with Ed25519 and a timestamp plus a one-use nonce.
 
@@ -36,15 +37,15 @@ docker build -t gopush .
 docker run -p 8080:8080 -v gopush-data:/data gopush
 ```
 
-The image runs migrations on start, stores the database in `/data/gopush.db`, and serves the web client at `/` (same origin as `/api`; set `web_dir` in `.conf` to do the same outside Docker). The home-lab stack in `dev-environment-setup` builds this image from `~/projects/gopush` and publishes it at `https://push.lab.home.arpa`.
+The image runs migrations on start, stores the database in `/data/gopush.db`, and serves the web client at `/` (same origin as `/api`; set `web_dir` in `.conf` to do the same outside Docker). The Web Push (VAPID) key pair is created on first start in `/data/vapid.json` (mode 0600; `vapid_key_file` and `vapid_subject` in `.conf` override it). The container needs outbound HTTPS to the browsers' push services. The home-lab stack in `dev-environment-setup` builds this image from `~/projects/gopush` and publishes it at `https://<LAB_IP>` and `https://push.lab.home.arpa`.
 
 ## CLI
 
 ```sh
 go run ./cmd/cli create team-alerts
-go run ./cmd/cli invite team-alerts
+go run ./cmd/cli invite team-alerts            # or --link: one link to open on the joining device
 go run ./cmd/cli join team-alerts --code INVITE_CODE --key TOPIC_KEY
-go run ./cmd/cli notify team-alerts 'build finished'
+go run ./cmd/cli notify team-alerts 'build finished' [--title 'CI']
 go run ./cmd/cli listen team-alerts
 ```
 
@@ -58,7 +59,9 @@ npm install
 npm run dev
 ```
 
-Vite proxies `/api` to `http://localhost:8080`. The client can also connect to another API URL. It publishes notifications to the selected topic and reads only events after the saved per-topic SSE cursor.
+Vite proxies `/api` to `http://localhost:8080`. The client always talks to its own origin (the server sends no CORS headers and a strict Content-Security-Policy). It publishes notifications to the selected topic and reads only events after the saved per-topic SSE cursor.
+
+It is an installable app (manifest + service worker). "Turn on notifications" subscribes the browser to Web Push and registers the subscription for every topic of the device. Invite links (`https://<server>/#join=…`, made by "Invite a device" or `gopush invite --link`) carry the invite code and topic key in the URL fragment, which browsers never send to the server; the app removes it from the address bar on load. Messages that are JSON `{"title": "...", "body": "..."}` are shown with a title. Web Push needs a secure context: HTTPS with a certificate the device trusts (or localhost). On iPhone, push works only after "Add to Home Screen" (iOS 16.4+).
 
 ## API signing
 
@@ -76,4 +79,4 @@ The Go tests exercise migration upgrades, invite consumption, topic notification
 
 ## Current security boundaries
 
-The relay sees topic IDs, device public keys, timestamps, notification sizes, and delivery timing. It does not decrypt notification bodies. The web client currently stores private and topic keys in browser local storage. The shared topic key is not automatically rotated when a device is revoked, so revocation cannot erase that device's prior or future access to notifications encrypted with the existing key.
+The relay sees topic IDs, device public keys, timestamps, notification sizes, and delivery timing. It does not decrypt notification bodies. With Web Push, the browser's push service (Google, Apple, Mozilla, Microsoft) also sees that a device got a push, when, and its size, never the text (RFC 8291 encryption on top of the topic encryption). Push subscriptions are accepted only for those services' https endpoints, so clients cannot make the relay call other hosts. The web client stores private and topic keys in browser local storage; topic keys are mirrored to IndexedDB so the service worker can decrypt pushes. The shared topic key is not automatically rotated when a device is revoked, so revocation cannot erase that device's prior or future access to notifications encrypted with the existing key.

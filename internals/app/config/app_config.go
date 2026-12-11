@@ -12,6 +12,11 @@ type Config struct {
 	Versions []string `mapstructure:"versions"`
 	// WebDir, when set, is the built web client (cmd/web/dist) served at "/".
 	WebDir string `mapstructure:"web_dir"`
+	// VAPIDKeyFile holds the Web Push key pair (created on first start, mode 0600);
+	// default: vapid.json next to the database.
+	VAPIDKeyFile string `mapstructure:"vapid_key_file"`
+	// VAPIDSubject is the contact sent to push services (mailto: or https: URL).
+	VAPIDSubject string `mapstructure:"vapid_subject"`
 
 	DB struct {
 		File              string `mapstructure:"file_path"`

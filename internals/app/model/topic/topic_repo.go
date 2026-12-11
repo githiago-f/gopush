@@ -375,22 +375,18 @@ func (r *Repository) FindActiveDeviceByPublicKey(ctx context.Context, topicID, p
 	return &d, err
 }
 
-func (r *Repository) PublishNotification(ctx context.Context, id, topicID, senderID, payload string) error {
-	res, err := r.db.ExecContext(ctx, `
+// PublishNotification stores the ciphertext as the topic's next sequence and returns it.
+func (r *Repository) PublishNotification(ctx context.Context, id, topicID, senderID, payload string) (int64, error) {
+	var sequence int64
+	err := r.db.QueryRowContext(ctx, `
 		INSERT INTO topic_notifications(id, topic_id, sender_device_id, ciphertext, sequence)
 		SELECT ?, ?, ?, ?, COALESCE((SELECT MAX(sequence) + 1 FROM topic_notifications WHERE topic_id = ?), 1)
-	WHERE EXISTS (SELECT 1 FROM topic_devices WHERE id=? AND topic_id=? AND revoked_at IS NULL)`, id, topicID, senderID, payload, topicID, senderID, topicID)
-	if err != nil {
-		return err
+	WHERE EXISTS (SELECT 1 FROM topic_devices WHERE id=? AND topic_id=? AND revoked_at IS NULL)
+	RETURNING sequence`, id, topicID, senderID, payload, topicID, senderID, topicID).Scan(&sequence)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrDeviceNotFound
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrDeviceNotFound
-	}
-	return nil
+	return sequence, err
 }
 
 func (r *Repository) NotificationsAfter(ctx context.Context, topicID string, after int64, limit int) ([]Notification, error) {

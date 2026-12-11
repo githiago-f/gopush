@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -88,14 +89,22 @@ func main() {
 		if e != nil {
 			return e
 		}
+		if link, _ := cmd.Flags().GetBool("link"); link {
+			fmt.Println(inviteLink(args[0], out.AccessCode, i.GroupKey))
+			return nil
+		}
 		fmt.Printf("Invite code: %s\nExpires: %s\nTopic key: %s\n", out.AccessCode, out.ExpiresAt, i.GroupKey)
 		return nil
 	}}
+	invite.Flags().Bool("link", false, "print one link (invite code and topic key in its #fragment) to open on the joining device")
 	join := &cobra.Command{Use: "join TOPIC_ID", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		code, _ := cmd.Flags().GetString("code")
 		group, _ := cmd.Flags().GetString("key")
 		if code == "" || group == "" {
 			return fmt.Errorf("--code and --key are required")
+		}
+		if _, e := decodeTopicKey(group); e != nil {
+			return fmt.Errorf("--key: %w", e)
 		}
 		priv, pub, e := keypair()
 		if e != nil {
@@ -116,19 +125,25 @@ func main() {
 		if e != nil {
 			return e
 		}
-		key, e := base64.RawURLEncoding.DecodeString(i.GroupKey)
+		key, e := decodeTopicKey(i.GroupKey)
 		if e != nil {
 			return e
 		}
-		ciphertext := base64.RawURLEncoding.EncodeToString(utilz.EncryptMessage(key, args[1], ""))
+		text := args[1]
+		if title, _ := cmd.Flags().GetString("title"); title != "" {
+			b, _ := json.Marshal(map[string]string{"title": title, "body": text})
+			text = string(b)
+		}
+		ciphertext := base64.RawURLEncoding.EncodeToString(utilz.EncryptMessage(key, text, ""))
 		return makeClient(i).Publish(args[0], ciphertext)
 	}}
+	message.Flags().String("title", "", "notification title (the message becomes its body)")
 	inbox := &cobra.Command{Use: "listen TOPIC_ID", Aliases: []string{"inbox"}, Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		i, e := load(args[0])
 		if e != nil {
 			return e
 		}
-		key, e := base64.RawURLEncoding.DecodeString(i.GroupKey)
+		key, e := decodeTopicKey(i.GroupKey)
 		if e != nil {
 			return e
 		}
@@ -170,6 +185,25 @@ func main() {
 		os.Exit(1)
 	}
 }
+
+// decodeTopicKey accepts the topic key as the CLI writes it (base64url) or as the web
+// client does (standard base64, padded).
+func decodeTopicKey(s string) ([]byte, error) {
+	s = strings.TrimRight(strings.TrimSpace(s), "=")
+	s = strings.NewReplacer("+", "-", "/", "_").Replace(s)
+	k, err := base64.RawURLEncoding.DecodeString(s)
+	if err == nil && len(k) != 32 {
+		err = fmt.Errorf("topic key must be 32 bytes, got %d", len(k))
+	}
+	return k, err
+}
+
+// inviteLink carries the invite in the URL fragment, which browsers never send to the server.
+func inviteLink(topic, code, key string) string {
+	b, _ := json.Marshal(map[string]string{"topic_id": topic, "access_code": code, "group_key": key})
+	return strings.TrimRight(apiURL, "/") + "/#join=" + base64.RawURLEncoding.EncodeToString(b)
+}
+
 func randomKey() []byte {
 	b := make([]byte, 32)
 	if _, e := rand.Read(b); e != nil {
