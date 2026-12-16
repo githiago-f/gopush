@@ -148,6 +148,9 @@ func streamNotifications(c fiber.Ctx) error {
 	if !checkSignature(device.PublicKey, c) {
 		return c.Status(403).JSON(fiber.Map{"errors": "Cannot validate signature"})
 	}
+	// Fiber reuses the request's buffers once the handler returns, while the stream goes on:
+	// keep the topic from the database, never the one from c.Params.
+	topicID = device.TopicID
 	after := int64(0)
 	once := c.Query("once") == "true"
 	if raw := c.Get("Last-Event-ID"); raw != "" {
