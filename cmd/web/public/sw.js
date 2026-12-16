@@ -45,6 +45,44 @@ function parseMessage(text) {
   return { title: '', body: text }
 }
 
+// Unread counts, shared with the page (src/main.tsx keeps the same database).
+function openUnreadDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('gopush-unread', 1)
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore('unread', { keyPath: ['topic', 'seq'] })
+      req.result.createObjectStore('read')
+    }
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error)
+  })
+}
+
+// counts a pushed notification, unless it was already read, and updates the app icon's badge
+async function countUnread(topic, seq) {
+  const db = await openUnreadDB()
+  let total = 0
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(['unread', 'read'], 'readwrite')
+      const unread = tx.objectStore('unread'), read = tx.objectStore('read').get(topic)
+      read.onsuccess = () => {
+        if (seq > (read.result || 0)) unread.put({ topic, seq })
+        const count = unread.count()
+        count.onsuccess = () => { total = count.result }
+      }
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+  } finally { db.close() }
+  if ('BroadcastChannel' in self) {
+    const channel = new BroadcastChannel('gopush-unread')
+    channel.postMessage('')
+    channel.close()
+  }
+  if (self.navigator.setAppBadge) await (total ? self.navigator.setAppBadge(total) : self.navigator.clearAppBadge())
+}
+
 async function showPush(event) {
   let topic = '', seq = 0, title = 'gopush', body = 'New notification: open gopush to read it'
   try {
@@ -61,6 +99,7 @@ async function showPush(event) {
       }
     }
   } catch {}
+  const counted = topic && seq ? countUnread(topic, seq).catch(() => {}) : null
   await self.registration.showNotification(title.slice(0, 200), {
     body: body.slice(0, 2000),
     tag: `${topic}:${seq}`,
@@ -69,6 +108,7 @@ async function showPush(event) {
     timestamp: Date.now(),
     data: { url: topic ? `/?topic=${encodeURIComponent(topic)}` : '/' },
   })
+  await counted
 }
 
 self.addEventListener('install', () => self.skipWaiting())

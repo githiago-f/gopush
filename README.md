@@ -59,9 +59,13 @@ npm install
 npm run dev
 ```
 
-Vite proxies `/api` to `http://localhost:8080`. The client always talks to its own origin (the server sends no CORS headers and a strict Content-Security-Policy). It publishes notifications to the selected topic and reads only events after the saved per-topic SSE cursor.
+Vite proxies `/api` to `http://localhost:8080`. The client always talks to its own origin (the server sends no CORS headers and a strict Content-Security-Policy). It publishes notifications to the selected topic and reads only events after the saved per-topic SSE cursors.
 
-It is an installable app (manifest + service worker). "Turn on notifications" subscribes the browser to Web Push and registers the subscription for every topic of the device. Invite links (`https://<server>/#join=…`, made by "Invite a device" or `gopush invite --link`) carry the invite code and topic key in the URL fragment, which browsers never send to the server; the app removes it from the address bar on load. Messages that are JSON `{"title": "...", "body": "..."}` are shown with a title. Web Push needs a secure context: HTTPS with a certificate the device trusts (or localhost). On iPhone, push works only after "Add to Home Screen" (iOS 16.4+).
+The messages of the open topic fill the screen, newest first. The topic list is a drawer that closes when you pick a topic; creating a topic, joining by invite, publishing and inviting open in modals. Received messages (ciphertext) stay in the browser's IndexedDB until deleted. Pinned messages are marked there too, never on the server: the pin button lists them across topics, and clearing a topic keeps them.
+
+The client receives every topic of the device and counts the unread messages of each: in the topic list, the browser tab (title and icon) and, where the platform has app badges (iPhone, desktop), the installed app's icon. With Web Push on, the service worker keeps counting while the app is closed. A topic is read when its newest messages are on screen.
+
+It is an installable app (manifest + service worker). "Turn on notifications" subscribes the browser to Web Push and registers the subscription for every topic of the device. Invite links (`https://<server>/#join=…`, made by "Invite a device" in the topic options or `gopush invite --link`) carry the invite code and topic key in the URL fragment, which browsers never send to the server; the app removes it from the address bar on load. Messages that are JSON `{"title": "...", "body": "..."}` are shown with a title. Web Push needs a secure context: HTTPS with a certificate the device trusts (or localhost). On iPhone, push works only after "Add to Home Screen" (iOS 16.4+).
 
 ## API signing
 

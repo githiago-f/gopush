@@ -1,12 +1,11 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider, useMutation } from '@tanstack/react-query'
 import { createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
+import { Dialog, Icon } from './ui'
 import './style.css'
-import './topics.css'
 
 type Identity = { privateKey: string; publicKey: string; deviceId: string; deviceIds?: Record<string,string>; topics: Record<string,string>; lastEvents?: Record<string,number> }
-type Notification = { id:string; topic_id:string; sender_device_id:string; ciphertext:string; created_at:string; sequence:number; plaintext?:string }
 type Invite = { topic_id:string; access_code:string; group_key:string }
 const stateKey='gopush.identity.v1'
 // the web client is served by the relay itself: same origin, no CORS
@@ -34,13 +33,55 @@ async function syncTopicKeys(topics:Record<string,string>|null){
 
 // Received notifications are kept in IndexedDB (ciphertext only, decrypted for display)
 // until the user deletes them; the SSE cursor keeps deleted ones from coming back.
-type StoredMessage = Omit<Notification,'plaintext'>
+// pinned_at marks the ones the user pinned; it never leaves this device.
+type StoredMessage = { id:string; topic_id:string; sender_device_id:string; ciphertext:string; created_at:string; sequence:number; pinned_at?:string }
 function openMsgDB():Promise<IDBDatabase>{return new Promise((resolve,reject)=>{const r=indexedDB.open('gopush-messages',1);r.onupgradeneeded=()=>{const st=r.result.createObjectStore('messages',{keyPath:['topic_id','sequence']});st.createIndex('topic','topic_id')};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}
 async function msgTx<T>(mode:IDBTransactionMode,run:(st:IDBObjectStore)=>IDBRequest<T>|void):Promise<T|undefined>{const db=await openMsgDB();try{return await new Promise<T|undefined>((resolve,reject)=>{const tx=db.transaction('messages',mode);const req=run(tx.objectStore('messages'));let out:T|undefined;if(req)req.onsuccess=()=>{out=req.result};tx.oncomplete=()=>resolve(out);tx.onerror=()=>reject(tx.error)})}finally{db.close()}}
-const saveMessage=(m:StoredMessage)=>msgTx('readwrite',st=>{st.put(m)})
+// a message received again (SSE replay) keeps its pin
+const saveMessage=(m:StoredMessage)=>msgTx('readwrite',st=>{const r=st.get([m.topic_id,m.sequence]);r.onsuccess=()=>{const old=r.result as StoredMessage|undefined;st.put(old?.id===m.id&&old.pinned_at?{...m,pinned_at:old.pinned_at}:m)}})
+const setPinned=(topic:string,sequence:number,pinned:boolean)=>msgTx('readwrite',st=>{const r=st.get([topic,sequence]);r.onsuccess=()=>{const {pinned_at:_,...m}=(r.result||{}) as StoredMessage;if(r.result)st.put(pinned?{...m,pinned_at:new Date().toISOString()}:m)}})
+const loadPinned=async()=>((await msgTx<StoredMessage[]>('readonly',st=>st.getAll()))||[]).filter(m=>m.pinned_at)
 const loadMessages=async(topic:string)=>((await msgTx<StoredMessage[]>('readonly',st=>st.index('topic').getAll(topic)))||[]).sort((a,b)=>a.sequence-b.sequence)
 const deleteMessage=(topic:string,sequence:number)=>msgTx('readwrite',st=>{st.delete([topic,sequence])})
-const clearMessages=(topic:string|null)=>msgTx('readwrite',st=>{if(topic===null){st.clear();return}const r=st.index('topic').openKeyCursor(IDBKeyRange.only(topic));r.onsuccess=()=>{const c=r.result;if(c){st.delete(c.primaryKey);c.continue()}}})
+// null: everything; a topic: all but its pinned messages
+const clearMessages=(topic:string|null)=>msgTx('readwrite',st=>{if(topic===null){st.clear();return}const r=st.index('topic').openCursor(IDBKeyRange.only(topic));r.onsuccess=()=>{const c=r.result;if(c){if(!(c.value as StoredMessage).pinned_at)c.delete();c.continue()}}})
+
+// Unread notifications are counted in IndexedDB, shared with the service worker, which adds
+// the ones pushed while the app is closed. Keyed by topic and sequence, so one seen by both
+// counts once; "read" holds the last sequence read in each topic. Keep in step with sw.js.
+function openUnreadDB():Promise<IDBDatabase>{return new Promise((resolve,reject)=>{const r=indexedDB.open('gopush-unread',1);r.onupgradeneeded=()=>{r.result.createObjectStore('unread',{keyPath:['topic','seq']});r.result.createObjectStore('read')};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}
+async function unreadTx<T>(mode:IDBTransactionMode,run:(unread:IDBObjectStore,read:IDBObjectStore)=>IDBRequest<T>|void):Promise<T|undefined>{const db=await openUnreadDB();try{return await new Promise<T|undefined>((resolve,reject)=>{const tx=db.transaction(['unread','read'],mode);const req=run(tx.objectStore('unread'),tx.objectStore('read'));tx.oncomplete=()=>resolve(req?req.result:undefined);tx.onerror=()=>reject(tx.error)})}finally{db.close()}}
+const addUnread=(topic:string,seq:number)=>unreadTx('readwrite',(unread,read)=>{const r=read.get(topic);r.onsuccess=()=>{if(seq>(r.result||0))unread.put({topic,seq})}})
+const markRead=(topic:string,upTo:number)=>unreadTx('readwrite',(unread,read)=>{const r=read.get(topic);r.onsuccess=()=>{read.put(Math.max(upTo,r.result||0),topic);unread.delete(IDBKeyRange.bound([topic,0],[topic,upTo]))}})
+const clearUnread=()=>unreadTx('readwrite',(unread,read)=>{unread.clear();read.clear()})
+async function unreadCounts(){const counts:Record<string,number>={};for(const u of (await unreadTx<{topic:string}[]>('readonly',unread=>unread.getAll()))||[])counts[u.topic]=(counts[u.topic]||0)+1;return counts}
+const unreadChannel='BroadcastChannel' in window?new BroadcastChannel('gopush-unread'):null // other tabs and the service worker
+const countText=(n:number)=>n>99?'99+':String(n)
+// The count goes on the installed app's icon, the tab title and the tab icon.
+let iconCount=-1
+function showCount(n:number){
+ document.title=n?`(${countText(n)}) gopush`:'gopush · Secure notifications'
+ if(n===iconCount)return
+ iconCount=n
+ if('setAppBadge' in navigator)void (n?navigator.setAppBadge(n):navigator.clearAppBadge()).catch(()=>{})
+ const link=document.querySelector<HTMLLinkElement>('link[rel=icon]');if(!link)return
+ if(!n){link.type='image/svg+xml';link.href='/icons/icon.svg';return}
+ const image=new Image()
+ image.onload=()=>{
+  const canvas=document.createElement('canvas');canvas.width=canvas.height=64
+  const c=canvas.getContext('2d');if(!c||iconCount!==n)return
+  c.drawImage(image,0,0,64,64);c.fillStyle='#e5383b';c.beginPath();c.arc(42,42,22,0,7);c.fill()
+  c.fillStyle='#fff';c.font=`bold ${n>9?26:34}px system-ui, sans-serif`;c.textAlign='center';c.textBaseline='middle';c.fillText(n>99?'99':String(n),42,44)
+  link.type='image/png';link.href=canvas.toDataURL('image/png')
+ }
+ image.src='/icons/icon-192.png'
+}
+// Reading a topic also takes its notifications off the lock screen (on Android they are the icon's badge).
+async function closeShown(topic:string){
+ if(!('serviceWorker' in navigator))return
+ const reg=await navigator.serviceWorker.getRegistration()
+ for(const n of await reg?.getNotifications?.()||[])if(n.tag.startsWith(`${topic}:`))n.close()
+}
 
 // ---------------------------------------------------------------- API
 async function signedHeaders(method:string,path:string,data:string,identity:Identity,deviceId:string){
@@ -57,11 +98,48 @@ async function call<T>(path:string,method:string,body:unknown,identity:Identity,
 }
 async function openEvents(topic:string,identity:Identity,after:number,signal:AbortSignal){
  const path=`/topics/${encodeURIComponent(topic)}/events`
- return fetch(`${apiBase}/api${path}`,{method:'GET',signal,headers:{...await signedHeaders('GET',path,'',identity,deviceFor(identity,topic)),...(after>0?{'Last-Event-ID':String(after)}:{})}})
+ return fetch(`${apiBase}/api${path}`,{method:'GET',cache:'no-store',signal,headers:{...await signedHeaders('GET',path,'',identity,deviceFor(identity,topic)),...(after>0?{'Last-Event-ID':String(after)}:{})}})
 }
 async function encrypt(keyText:string,text:string){const key=await crypto.subtle.importKey('raw',unb64(keyText),{name:'AES-GCM'},false,['encrypt']);const nonce=crypto.getRandomValues(new Uint8Array(12));const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce},key,enc.encode(text));const bytes=new Uint8Array(nonce.length+cipher.byteLength);bytes.set(nonce);bytes.set(new Uint8Array(cipher),nonce.length);return b64url(bytes)}
 async function decrypt(keyText:string,text:string){const bytes=unb64(text);const key=await crypto.subtle.importKey('raw',unb64(keyText),{name:'AES-GCM'},false,['decrypt']);const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.slice(0,12)},key,bytes.slice(12));return dec.decode(plain)}
 function parseMessage(text:string):{title:string;body:string}{try{const m=JSON.parse(text);if(m&&typeof m==='object'&&typeof m.body==='string')return {title:typeof m.title==='string'?m.title:'',body:m.body}}catch{}return {title:'',body:text}}
+
+// Receives one topic until aborted: stores each message, moves the topic's cursor, then reports it.
+type StreamState='connecting'|'live'|'reconnecting'|'revoked'
+async function streamTopic(topic:string,identity:Identity,signal:AbortSignal,onState:(state:StreamState)=>void,onMessage:(m:StoredMessage)=>Promise<void>){
+ while(!signal.aborted){
+  try{
+   let cursor=getIdentity()?.lastEvents?.[topic]||0
+   const response=await openEvents(topic,identity,cursor,signal)
+   if(!response.ok||!response.body)throw Error((await response.text())||`SSE request failed (${response.status})`)
+   onState('live')
+   const reader=response.body.getReader(),decoder=new TextDecoder();let buffer=''
+   while(!signal.aborted){
+    const {value,done}=await reader.read();if(done)break
+    buffer+=decoder.decode(value,{stream:true}).replaceAll('\r\n','\n')
+    let boundary
+    while((boundary=buffer.indexOf('\n\n'))>=0){
+     const block=buffer.slice(0,boundary);buffer=buffer.slice(boundary+2)
+     let event='message',eventID='',data=''
+     for(const line of block.split('\n')){if(line.startsWith('event:'))event=line.slice(6).trim();else if(line.startsWith('id:'))eventID=line.slice(3).trim();else if(line.startsWith('data:'))data+=line.slice(5).trim()}
+     if(event==='revoked'){onState('revoked');return}
+     if(event!=='notification'||!data)continue
+     const sequence=Number(eventID);if(!Number.isSafeInteger(sequence)||sequence<=cursor)continue
+     const item={...JSON.parse(data) as Omit<StoredMessage,'sequence'>,sequence}
+     await saveMessage(item).catch(()=>{})
+     if(signal.aborted)return // the cursor is not moved, so the next stream gets it again
+     cursor=sequence
+     const latest=getIdentity();if(latest){latest.lastEvents={...latest.lastEvents,[topic]:cursor};saveIdentity(latest)}
+     await onMessage(item)
+    }
+   }
+  }catch{}
+  if(signal.aborted)return
+  onState('reconnecting');await new Promise(resolve=>setTimeout(resolve,1500))
+ }
+}
+// Browsers allow 6 HTTP/1.1 connections per site and each stream holds one; HTTP/2 has no such limit.
+const maxStreams=(performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming|undefined)?.nextHopProtocol==='http/1.1'?4:Infinity
 
 // An invite is a link with {topic_id, access_code, group_key} base64url-encoded in #join=
 // (the fragment never reaches the server), or that JSON itself.
@@ -121,70 +199,250 @@ function pendingInvite():Invite|null{
 const startInvite=pendingInvite()
 const startTopic=new URLSearchParams(location.search).get('topic')||''
 
+type Panel='topics'|'create'|'join'|'publish'|'options'|'invite'|'certificate'|null
+type Shown = StoredMessage & {plaintext:string}
+const topicKeyName='gopush.topic' // last opened topic
+const topicPattern=/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+const decryptAll=(messages:StoredMessage[],keys:Record<string,string>):Promise<Shown[]>=>Promise.all(messages.map(async m=>({...m,plaintext:await decrypt(keys[m.topic_id]||'',m.ciphertext).catch(()=>'[cannot decrypt]')})))
+const idOf=(m:StoredMessage)=>`${m.topic_id}:${m.sequence}`
+function dayLabel(iso:string){
+ const d=new Date(iso),today=new Date(),yesterday=new Date();yesterday.setDate(today.getDate()-1)
+ if(d.toDateString()===today.toDateString())return 'Today'
+ if(d.toDateString()===yesterday.toDateString())return 'Yesterday'
+ return d.toLocaleDateString(undefined,{weekday:'short',day:'numeric',month:'short',...(d.getFullYear()!==today.getFullYear()?{year:'numeric'}:{})})
+}
+function firstTopic(){
+ const topics=Object.keys(getIdentity()?.topics||{})
+ return [startTopic,localStorage.getItem(topicKeyName)||''].find(t=>topics.includes(t))||topics[0]||''
+}
+
 function App(){
  const [identity,setIdentity]=useState<Identity|null>(getIdentity)
- const [topic,setTopic]=useState(startInvite?.topic_id||startTopic||Object.keys(getIdentity()?.topics||{})[0]||'')
- const [inviteCode,setInviteCode]=useState(startInvite?.access_code||''),[groupKey,setGroupKey]=useState(startInvite?.group_key||'')
- const [invite,setInvite]=useState(''),[message,setMessage]=useState(''),[notice,setNotice]=useState(startInvite?'Invite loaded: press Join topic':'')
+ const [topic,setTopic]=useState(firstTopic)
+ const [panel,setPanel]=useState<Panel>(startInvite?'join':null)
+ const [pinnedOnly,setPinnedOnly]=useState(false)
+ const [notice,setNotice]=useState('')
+ const [connections,setConnections]=useState<Record<string,StreamState>>({})
+ const [messages,setMessages]=useState<Shown[]|null>(null) // of the open topic; null while loading
+ const [pins,setPins]=useState<Shown[]>([]) // of every topic
+ const [unread,setUnread]=useState<Record<string,number>>({}) // by topic
+ const [atNewest,setAtNewest]=useState(true)
+ const [visible,setVisible]=useState(!document.hidden)
  const [pushState,setPushState]=useState<string>(()=>!pushSupported?'unsupported':Notification.permission)
  const [certProblem,setCertProblem]=useState(false)
- useEffect(()=>{swReady.then(()=>setCertProblem(false)).catch(()=>setCertProblem(/ssl|certificate|security|secure/i.test(swFailure)||!window.isSecureContext))},[])
+ const feed=useRef<HTMLDivElement>(null)
+ const openedTopic=useRef(topic)
+ const topics=Object.keys(identity?.topics||{}), topicList=topics.join(',')
  const activeKey=identity?.topics[topic]||''
- const topicList=Object.keys(identity?.topics||{}).join(',')
- const [notifications,setNotifications]=useState<Notification[]>([])
+ const connection=connections[topic]||'connecting'
+ const totalUnread=topics.reduce((n,id)=>n+(unread[id]||0),0)
  const fail=(e:unknown)=>setNotice(errText(e))
+ const close=()=>setPanel(null)
+
+ useEffect(()=>{swReady.then(()=>setCertProblem(false)).catch(()=>setCertProblem(/ssl|certificate|security|secure/i.test(swFailure)||!window.isSecureContext))},[])
+ useEffect(()=>{if(!notice)return;const t=setTimeout(()=>setNotice(''),8000);return()=>clearTimeout(t)},[notice])
  // keep the server's subscriptions and the worker's keys current on every visit
  useEffect(()=>{if(identity&&pushSupported&&Notification.permission==='granted')enablePush(identity,false).then(()=>setPushState('granted')).catch(fail)},[identity?.privateKey,topicList])
+ const reloadPins=async()=>setPins((await decryptAll(await loadPinned(),getIdentity()?.topics||{})).sort((a,b)=>b.created_at.localeCompare(a.created_at)))
+ useEffect(()=>{void reloadPins().catch(()=>{})},[topicList])
+ useEffect(()=>{setAtNewest(true);feed.current?.scrollTo(0,0)},[topic,pinnedOnly])
+
+ // messages of the open topic: the kept ones, plus those its stream delivers meanwhile
  useEffect(()=>{
-  if(!identity||!topic||!activeKey)return
-  const controller=new AbortController();let stopped=false
-  setNotifications([])
-  const connect=async()=>{
-   const kept=await loadMessages(topic).catch(()=>[] as StoredMessage[])
-   const shown=await Promise.all(kept.map(async m=>({...m,plaintext:await decrypt(activeKey,m.ciphertext).catch(()=>'[cannot decrypt]')})))
-   if(!stopped)setNotifications(shown)
-   while(!stopped){try{
-   const stored=getIdentity();let cursor=stored?.lastEvents?.[topic]||0
-   const response=await openEvents(topic,identity,cursor,controller.signal)
-   if(!response.ok||!response.body)throw Error((await response.text())||`SSE request failed (${response.status})`)
-   const reader=response.body.getReader(),decoder=new TextDecoder();let buffer=''
-   while(!stopped){const {value,done}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true}).replaceAll('\r\n','\n')
-    let boundary;while((boundary=buffer.indexOf('\n\n'))>=0){const block=buffer.slice(0,boundary);buffer=buffer.slice(boundary+2);if(!block||block.startsWith(':'))continue
-     let event='message',eventID='',data='';for(const line of block.split('\n')){if(line.startsWith('event:'))event=line.slice(6).trim();else if(line.startsWith('id:'))eventID=line.slice(3).trim();else if(line.startsWith('data:'))data+=line.slice(5).trim()}
-     if(event==='revoked'){setNotice('This device was revoked from the topic');stopped=true;break}
-     if(event!=='notification'||!data)continue
-     const item=JSON.parse(data) as Omit<Notification,'sequence'|'plaintext'>;const sequence=Number(eventID);if(!Number.isSafeInteger(sequence)||sequence<=cursor)continue
-     await saveMessage({...item,sequence}).catch(()=>{})
-     const plaintext=await decrypt(activeKey,item.ciphertext).catch(()=> '[cannot decrypt]');setNotifications(previous=>previous.some(p=>p.sequence===sequence)?previous:[...previous,{...item,sequence,plaintext}]);cursor=sequence
-     const latest=getIdentity();if(latest){latest.lastEvents={...latest.lastEvents,[topic]:cursor};saveIdentity(latest)}
-    }
-   }
-  }catch(error){if(controller.signal.aborted||stopped)break;setNotice(`SSE reconnecting: ${errText(error)}`)}
-   if(!stopped)await new Promise(resolve=>setTimeout(resolve,1500))
-  }}
-  void connect();return()=>{stopped=true;controller.abort()}
- },[identity?.privateKey,identity?.deviceIds?.[topic],identity?.deviceId,topic,activeKey])
- const doCreate=useMutation({mutationFn:async()=>{const i=identity||await newIdentity();const group=b64(crypto.getRandomValues(new Uint8Array(32)));const t=await call<{id:string;device_id:string}>('/topics','POST',{id:topic,owner_public_key:i.publicKey},i,'');i.deviceId=t.device_id;i.deviceIds={...i.deviceIds,[t.id]:t.device_id};i.topics={...i.topics,[t.id]:group};saveIdentity(i);persistStorage();setIdentity({...i});setTopic(t.id);setNotice(`Topic created: ${t.id}`)},onError:fail})
- const doInvite=useMutation({mutationFn:async()=>{if(!identity)throw Error('Create or join a topic first');const r=await call<{access_code:string;expires_at:string}>(`/topics/${encodeURIComponent(topic)}/invites`,'POST',undefined,identity,deviceFor(identity,topic));const inv:Invite={topic_id:topic,access_code:r.access_code,group_key:activeKey};setInvite(`${location.origin}/#join=${b64url(enc.encode(JSON.stringify(inv)))}`);setNotice(`Invite link, single use, expires ${new Date(r.expires_at).toLocaleString()}. It contains the topic key: send it only over a channel you trust.`)},onError:fail})
- const doJoin=useMutation({mutationFn:async()=>{if(unb64(groupKey).length!==32)throw Error('The topic key must be 32 bytes');const i=identity||await newIdentity();const r=await fetch(`${apiBase}/api/topics/${encodeURIComponent(topic)}/devices`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({access_code:inviteCode,public_key:i.publicKey})});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.errors||r.statusText);i.deviceId=d.id;i.deviceIds={...i.deviceIds,[topic]:d.id};i.topics={...i.topics,[topic]:groupKey};saveIdentity(i);persistStorage();setIdentity({...i});setInviteCode('');setGroupKey('');setNotice(pushState==='granted'?'Device joined topic':'Device joined topic. Turn on notifications above to get them on this device.')},onError:fail})
- const doSend=useMutation({mutationFn:async()=>{if(!identity)throw Error('Set up a device first');const ciphertext=await encrypt(activeKey,message);await call(`/topics/${encodeURIComponent(topic)}/notifications`,'POST',{ciphertext},identity,deviceFor(identity,topic));setMessage('')},onError:fail})
+  openedTopic.current=topic;setMessages(null)
+  if(!activeKey)return
+  let stopped=false
+  void loadMessages(topic).catch(()=>[]).then(kept=>decryptAll(kept,{[topic]:activeKey})).then(kept=>{
+   if(!stopped)setMessages(arrived=>[...kept,...(arrived||[]).filter(m=>!kept.some(k=>k.sequence===m.sequence))])
+  })
+  return()=>{stopped=true}
+ },[topic,activeKey])
+
+ // every topic is received, not only the open one, so each has its messages and unread count
+ const streamed=(topics.length<=maxStreams?topics:[topic,...topics.filter(t=>t!==topic)].slice(0,maxStreams)).filter(Boolean).sort().join(',')
+ useEffect(()=>{
+  if(!identity)return
+  const controller=new AbortController()
+  for(const id of streamed.split(',').filter(Boolean))void streamTopic(id,identity,controller.signal,
+   state=>{if(controller.signal.aborted)return;setConnections(c=>({...c,[id]:state}));if(state==='revoked')setNotice(`This device was revoked from ${id}`)},
+   async m=>{
+    if(m.sender_device_id!==deviceFor(identity,id)){await addUnread(id,m.sequence).catch(()=>{});unreadChannel?.postMessage('');await reloadUnread()}
+    const [shown]=await decryptAll([m],identity.topics)
+    if(openedTopic.current===id)setMessages(previous=>previous?.some(p=>p.sequence===m.sequence)?previous:[...previous||[],shown])
+   })
+  return()=>{controller.abort();setConnections({})}
+ },[identity?.privateKey,JSON.stringify(identity?.deviceIds),streamed])
+
+ const reloadUnread=async()=>setUnread(await unreadCounts().catch(()=>({})))
+ useEffect(()=>{
+  const reload=()=>{setVisible(!document.hidden);void reloadUnread()}
+  reload();document.addEventListener('visibilitychange',reload);unreadChannel?.addEventListener('message',reload)
+  return()=>{document.removeEventListener('visibilitychange',reload);unreadChannel?.removeEventListener('message',reload)}
+ },[])
+ useEffect(()=>showCount(totalUnread),[totalUnread])
+ // read = on screen: the topic is open, its newest messages are in view and so is the app
+ const reading=!!activeKey&&visible&&!pinnedOnly&&atNewest&&messages!==null
+ useEffect(()=>{
+  if(!reading)return
+  const upTo=Math.max(getIdentity()?.lastEvents?.[topic]||0,...(messages||[]).map(m=>m.sequence))
+  void markRead(topic,upTo).then(()=>{unreadChannel?.postMessage('');return reloadUnread()}).then(()=>closeShown(topic)).catch(()=>{})
+ },[reading,topic,messages,unread[topic]])
+
+ const openTopic=(id:string)=>{localStorage.setItem(topicKeyName,id);setTopic(id);setPinnedOnly(false);close()}
+ // Start from the stored identity, not the rendered one: it has the current SSE cursors.
+ const addTopic=(i:Identity,id:string,deviceId:string,key:string)=>{i.lastEvents=getIdentity()?.lastEvents;i.deviceId=deviceId;i.deviceIds={...i.deviceIds,[id]:deviceId};i.topics={...i.topics,[id]:key};saveIdentity(i);persistStorage();setIdentity(i);openTopic(id)}
+ const createTopic=async(id:string)=>{
+  const i=getIdentity()||await newIdentity()
+  const t=await call<{id:string;device_id:string}>('/topics','POST',{id,owner_public_key:i.publicKey},i,'')
+  addTopic(i,t.id,t.device_id,b64(crypto.getRandomValues(new Uint8Array(32))));setNotice(`Topic created: ${t.id}`)
+ }
+ const joinTopic=async(invite:Invite)=>{
+  if(unb64(invite.group_key).length!==32)throw Error('The topic key must be 32 bytes')
+  const i=getIdentity()||await newIdentity()
+  const r=await fetch(`${apiBase}/api/topics/${encodeURIComponent(invite.topic_id)}/devices`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({access_code:invite.access_code,public_key:i.publicKey})})
+  const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.errors||r.statusText)
+  addTopic(i,invite.topic_id,d.id,invite.group_key);setNotice(`Joined ${invite.topic_id}`)
+ }
+ const publish=async(text:string)=>{
+  if(!identity)throw Error('Set up a device first')
+  await call(`/topics/${encodeURIComponent(topic)}/notifications`,'POST',{ciphertext:await encrypt(activeKey,text)},identity,deviceFor(identity,topic))
+  close();setNotice('Published')
+ }
+ const createInvite=async()=>{
+  if(!identity)throw Error('Create or join a topic first')
+  const r=await call<{access_code:string;expires_at:string}>(`/topics/${encodeURIComponent(topic)}/invites`,'POST',undefined,identity,deviceFor(identity,topic))
+  const invite:Invite={topic_id:topic,access_code:r.access_code,group_key:activeKey}
+  return {link:`${location.origin}/#join=${b64url(enc.encode(JSON.stringify(invite)))}`,expires:r.expires_at}
+ }
  const doPush=useMutation({mutationFn:async()=>{if(!identity)throw Error('Join a topic first');setNotice(await enablePush(identity,true));setPushState(Notification.permission)},onError:e=>{fail(e);if(pushSupported)setPushState(Notification.permission)}})
  const doUnpush=useMutation({mutationFn:async()=>{await disablePush(identity);setPushState('default');setNotice('Notifications off on this device')},onError:fail})
- const reset=async()=>{if(!confirm('Forget this device? Its keys are deleted from this browser and it leaves every topic.'))return;await disablePush(identity).catch(()=>{});localStorage.removeItem(stateKey);await syncTopicKeys(null).catch(()=>{});await clearMessages(null).catch(()=>{});setNotifications([]);setIdentity(null);setNotice('Local identity cleared')}
- const pushText=pushState==='unsupported'?(isIOS&&!standalone?'On iPhone, add gopush to the Home Screen (Share → Add to Home Screen) and open it from there.':'This browser cannot receive push notifications.'):pushState==='denied'?'Notifications are blocked for this site: allow them in the browser or app settings.':pushState==='granted'?'This device gets a notification for every new message in your topics, even with the app closed.':'Get a notification for every new message, even with the app closed.'
- const hasTopics=!!identity&&Object.keys(identity.topics).length>0
- return <main><header><div className="brand"><span className="mark">G</span><div><b>gopush</b><small>private notification channels</small></div></div><button className="quiet" onClick={()=>void reset()}>Reset device</button></header>
- {certProblem&&<section className="card warn"><span className="eyebrow">THIS DEVICE DOES NOT TRUST THE SERVER</span><h2>Install the lab certificate first</h2><p className="muted">Without it the browser will not install gopush as an app or turn on notifications. Download <a href={`http://${location.hostname}/lab-push-ca.crt`}>the lab certificate</a> and install it as a CA certificate (Android: Settings › Security › Install from storage › CA certificate; Windows without admin: <code>certutil -user -addstore Root lab-push-ca.crt</code>), check its SHA-256 fingerprint, then reopen this page.</p></section>}
- <section className="hero"><span className="eyebrow">END-TO-END ENCRYPTED</span><h1>Your messages stay yours.</h1><p>Create a private topic, invite a device, and exchange notifications. Encryption keys stay on this device.</p></section>
- <section className="card push"><div className="section-title"><div><span className="eyebrow">NOTIFICATIONS</span><h2>This device</h2></div><span className="status">{pushState==='granted'?'ON':pushState==='denied'?'BLOCKED':pushState==='unsupported'?'UNAVAILABLE':'OFF'}</span></div><p className="muted">{pushText}{!hasTopics&&pushState!=='unsupported'?' Join a topic first.':''}</p>{pushSupported&&pushState!=='denied'&&(pushState==='granted'?<button className="secondary" disabled={doUnpush.isPending} onClick={()=>doUnpush.mutate()}>Turn off</button>:<button className="primary" disabled={!hasTopics||doPush.isPending} onClick={()=>doPush.mutate()}>Turn on notifications</button>)}</section>
- <section className="layout"><aside className="card"><div className="section-title"><div><span className="eyebrow">01 / TOPIC</span><h2>Connect a device</h2></div><span className="status">{identity?'DEVICE READY':'NO DEVICE'}</span></div>
- <label>Paste an invite link<input onChange={e=>{const inv=parseInvite(e.target.value);if(inv){setTopic(inv.topic_id);setInviteCode(inv.access_code);setGroupKey(inv.group_key);setNotice('Invite loaded: press Join topic');e.target.value=''}}} placeholder="https://…/#join=…"/></label>
- <label>Topic ID<input value={topic} onChange={e=>setTopic(e.target.value)} placeholder="team-alerts"/></label><label>Invite code<input value={inviteCode} onChange={e=>setInviteCode(e.target.value)} placeholder="One-time code"/></label><label>Topic key<input value={groupKey} onChange={e=>setGroupKey(e.target.value)} placeholder="Shared by the inviter"/></label><button className="primary" disabled={!topic||!inviteCode||!groupKey||doJoin.isPending} onClick={()=>doJoin.mutate()}>Join topic</button>
- <div className="divider"><span>OR START A NEW TOPIC</span></div><button className="secondary" disabled={!topic||doCreate.isPending||!!identity?.topics[topic]} onClick={()=>doCreate.mutate()}>Create topic “{topic||'…'}”</button>
- {identity&&<div className="device">Device <code>{deviceFor(identity,topic)||'New device'}</code>{hasTopics&&<div className="topic-list"><span>YOUR TOPICS</span>{Object.keys(identity.topics).map(id=><button key={id} className={topic===id?'selected':''} onClick={()=>setTopic(id)}>{id}<span>↗</span></button>)}</div>}</div>}</aside>
- <section className="card conversation"><div className="section-title"><div><span className="eyebrow">02 / TOPIC NOTIFICATIONS</span><h2>{topic||'Choose a topic'}</h2></div><div className="row"><button className="quiet compact" disabled={!activeKey||notifications.length===0} onClick={()=>{if(confirm(`Delete all ${notifications.length} kept messages of “${topic}” from this device?`))void clearMessages(topic).then(()=>setNotifications([]))}}>Clear</button><button className="secondary compact" disabled={!identity||!activeKey||doInvite.isPending} onClick={()=>doInvite.mutate()}>Invite a device</button></div></div><div className="thread">{!activeKey&&<p className="empty">Join or create a topic to view its notifications.</p>}{activeKey&&notifications.length===0&&<p className="empty">No messages kept on this device. New ones appear here and stay until you delete them and, with notifications on, on your lock screen.</p>}{notifications.map(n=>{const m=parseMessage(n.plaintext||'');return <article className="bubble" key={n.sequence}><button className="del" title="Delete from this device" aria-label="Delete message" onClick={()=>void deleteMessage(topic,n.sequence).then(()=>setNotifications(p=>p.filter(x=>x.sequence!==n.sequence)))}>×</button>{m.title&&<strong>{m.title}</strong>}<p>{m.body}</p><time>{new Date(n.created_at).toLocaleString()}</time></article>})}</div><div className="composer"><input value={message} onChange={e=>setMessage(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&message&&activeKey)doSend.mutate()}} placeholder="Write a topic notification…"/><button className="primary" disabled={!message||!activeKey||doSend.isPending} onClick={()=>doSend.mutate()}>Publish ↗</button></div></section></section>
- {(invite||notice)&&<section className="notice"><div><strong>{notice}</strong>{invite&&<textarea readOnly value={invite} onFocus={e=>e.currentTarget.select()}/>}</div><div className="row">{invite&&<button className="secondary" onClick={()=>void navigator.clipboard.writeText(invite)}>Copy link</button>}<button className="quiet" onClick={()=>{setNotice('');setInvite('')}}>Dismiss</button></div></section>}
- <footer><span>Messages are encrypted before leaving this device.</span><span>Ed25519 signatures · AES-256-GCM · Web Push</span></footer></main>
+ const reset=async()=>{
+  if(!confirm('Forget this device? Its keys and kept messages, pinned ones too, are deleted from this browser and it leaves every topic.'))return
+  await disablePush(identity).catch(()=>{});localStorage.removeItem(stateKey);localStorage.removeItem(topicKeyName);await syncTopicKeys(null).catch(()=>{});await clearMessages(null).catch(()=>{});await clearUnread().catch(()=>{})
+  setPins([]);setUnread({});setPinnedOnly(false);setIdentity(null);setTopic('');close();setNotice('Local identity cleared')
+ }
+
+ const pinnedIds=new Set(pins.map(idOf))
+ const togglePin=async(m:Shown)=>{try{await setPinned(m.topic_id,m.sequence,!pinnedIds.has(idOf(m)));await reloadPins()}catch(e){fail(e)}}
+ const remove=async(m:Shown)=>{
+  if(pinnedIds.has(idOf(m))&&!confirm('This message is pinned. Delete it from this device?'))return
+  try{await deleteMessage(m.topic_id,m.sequence);setMessages(p=>p&&p.filter(x=>idOf(x)!==idOf(m)));await reloadPins()}catch(e){fail(e)}
+ }
+ const clearable=(messages||[]).filter(m=>!pinnedIds.has(idOf(m))).length
+ const clear=async()=>{
+  if(!confirm(`Delete ${clearable} kept messages of “${topic}” from this device? Pinned messages stay.`))return
+  try{await clearMessages(topic);setMessages(await decryptAll(await loadMessages(topic),{[topic]:activeKey}));close()}catch(e){fail(e)}
+ }
+
+ const here=unread[topic]||0, elsewhere=totalUnread-here
+ const shown=pinnedOnly?pins:[...messages||[]].reverse()
+ const pushHint=pushState==='unsupported'?(isIOS&&!standalone?'On iPhone, add gopush to the Home Screen (Share → Add to Home Screen) and open it from there to get notifications.':'This browser cannot receive push notifications.'):pushState==='denied'?'Notifications are blocked for this site: allow them in the browser or app settings.':''
+ const status={connecting:'Connecting…',live:'Live',reconnecting:'Reconnecting…',revoked:'Device revoked'}[connection]
+ const pushButton=(className:string)=><button className={className} disabled={doPush.isPending} onClick={()=>{close();doPush.mutate()}}><Icon name="bell"/><span>Turn on notifications</span></button>
+
+ return <div className="app">
+  <header className="topbar">
+   <button className="icon" aria-label={elsewhere?`Topics (${elsewhere} new in other topics)`:'Topics'} onClick={()=>setPanel('topics')}><Icon name="menu"/>{elsewhere>0&&<span className="count">{countText(elsewhere)}</span>}</button>
+   <div className="heading"><h1>{pinnedOnly?'Pinned':topic||'gopush'}</h1>{pinnedOnly?<small>All topics, on this device</small>:activeKey&&<small role="status" className={connection==='live'?'live':'wait'}>{status}</small>}</div>
+   {topics.length>0&&<button className="icon pins" aria-label={`Pinned messages (${pins.length})`} aria-pressed={pinnedOnly} onClick={()=>setPinnedOnly(!pinnedOnly)}><Icon name="pin"/>{pins.length>0&&pins.length}</button>}
+   {activeKey&&!pinnedOnly&&<><button className="icon" aria-label="Publish a notification" onClick={()=>setPanel('publish')}><Icon name="send"/></button>
+   <button className="icon" aria-label="Topic options" onClick={()=>setPanel('options')}><Icon name="more"/></button></>}
+  </header>
+  {certProblem&&<div className="banner"><span>This device does not trust the server, so notifications cannot work.</span><button onClick={()=>setPanel('certificate')}>Fix</button></div>}
+  <div className="feed-wrap">
+   {here>0&&(pinnedOnly||!atNewest)&&<button className="primary jump" onClick={()=>{if(pinnedOnly)setPinnedOnly(false);else feed.current?.scrollTo({top:0})}}><Icon name="up"/>{countText(here)} new</button>}
+   <main className="feed" ref={feed} onScroll={e=>setAtNewest(e.currentTarget.scrollTop<40)}>
+    {topics.length===0?<div className="empty"><h2>No topics yet</h2><p>Start a topic, or join one with an invite link from another device.</p><button className="primary" onClick={()=>setPanel('create')}>New topic</button><button className="secondary" onClick={()=>setPanel('join')}>Join with an invite</button></div>
+    :pinnedOnly&&shown.length===0?<div className="empty"><h2>Nothing pinned</h2><p>Pin a message to keep it here. Pins stay on this device only.</p></div>
+    :!pinnedOnly&&messages?.length===0?<div className="empty"><h2>No messages</h2><p>New ones appear here and stay on this device until you delete them.</p>{pushState==='default'&&pushButton('secondary row-button')}</div>
+    :shown.map((m,index)=>{
+     const {title,body}=parseMessage(m.plaintext),day=dayLabel(m.created_at),pinned=pinnedIds.has(idOf(m))
+     const own=!!identity&&m.sender_device_id===deviceFor(identity,m.topic_id)
+     return <React.Fragment key={idOf(m)}>
+      {(index===0||dayLabel(shown[index-1].created_at)!==day)&&<div className="day">{day}</div>}
+      <article className={pinned?'message pinned':'message'}>
+       <div className="text">{title&&<h2>{title}</h2>}<p>{body}</p><div className="meta">{pinnedOnly&&`${m.topic_id} · `}<time dateTime={m.created_at} title={new Date(m.created_at).toLocaleString()}>{new Date(m.created_at).toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit'})}</time>{own&&' · sent from this device'}</div></div>
+       <div className="actions"><button className="icon" aria-label="Pin message" aria-pressed={pinned} onClick={()=>void togglePin(m)}><Icon name="pin"/></button><button className="icon" aria-label="Delete message from this device" onClick={()=>void remove(m)}><Icon name="trash"/></button></div>
+      </article>
+     </React.Fragment>})}
+   </main>
+  </div>
+  {notice&&<div className="toast" role="status"><span>{notice}</span><button className="icon" aria-label="Dismiss" onClick={()=>setNotice('')}><Icon name="close"/></button></div>}
+
+  {panel==='topics'&&<Dialog label="Topics" variant="drawer" onClose={close}>
+   <nav className="topics">
+    {topics.map(id=><button key={id} className="row-button" aria-current={!pinnedOnly&&id===topic} onClick={()=>openTopic(id)}><span>{id}</span>{unread[id]>0&&<b className="count" aria-label={`${unread[id]} new`}>{countText(unread[id])}</b>}</button>)}
+    {topics.length===0&&<p className="hint">No topics yet.</p>}
+   </nav>
+   <div className="foot">
+    <button className="row-button" onClick={()=>setPanel('create')}><Icon name="plus"/><span>New topic</span></button>
+    <button className="row-button" onClick={()=>setPanel('join')}><Icon name="link"/><span>Join with an invite</span></button>
+    {topics.length>0&&pushState==='default'&&pushButton('row-button')}
+    {pushState==='granted'&&<button className="row-button" disabled={doUnpush.isPending} onClick={()=>{close();doUnpush.mutate()}}><Icon name="bell"/><span>Turn off notifications</span></button>}
+    {pushHint&&<p className="hint">{pushHint}</p>}
+    {identity&&<button className="row-button danger" onClick={()=>void reset()}><Icon name="trash"/><span>Reset device</span></button>}
+   </div>
+  </Dialog>}
+  {panel==='create'&&<Dialog label="New topic" onClose={close}><CreateForm existing={topics} onCreate={createTopic}/></Dialog>}
+  {panel==='join'&&<Dialog label="Join with an invite" onClose={close}><JoinForm initial={startInvite} onJoin={joinTopic}/></Dialog>}
+  {panel==='publish'&&<Dialog label={`Publish to ${topic}`} onClose={close}><PublishForm onPublish={publish}/></Dialog>}
+  {panel==='options'&&<Dialog label={topic} onClose={close}>
+   <p>Device <code>{identity&&deviceFor(identity,topic)}</code></p>
+   <div><button className="row-button" onClick={()=>setPanel('invite')}><Icon name="link"/><span>Invite a device</span></button>
+   <button className="row-button danger" disabled={clearable===0} onClick={()=>void clear()}><Icon name="trash"/><span>Clear messages, keep pinned</span></button></div>
+  </Dialog>}
+  {panel==='invite'&&<Dialog label={`Invite to ${topic}`} onClose={close}><InvitePanel onCreate={createInvite}/></Dialog>}
+  {panel==='certificate'&&<Dialog label="Install the lab certificate" onClose={close}><p>Without it the browser will not install gopush as an app or turn on notifications. Download <a href={`http://${location.hostname}/lab-push-ca.crt`}>the lab certificate</a> and install it as a CA certificate (Android: Settings › Security › Install from storage › CA certificate; Windows without admin: <code>certutil -user -addstore Root lab-push-ca.crt</code>), check its SHA-256 fingerprint, then reopen this page.</p></Dialog>}
+ </div>
+}
+
+const FormError=({error}:{error:unknown})=>error?<p className="error" role="alert">{errText(error)}</p>:null
+
+function CreateForm({existing,onCreate}:{existing:string[];onCreate:(id:string)=>Promise<void>}){
+ const [id,setId]=useState('')
+ const create=useMutation({mutationFn:()=>onCreate(id)})
+ const problem=existing.includes(id)?'This device is already in that topic.':id&&!topicPattern.test(id)?'Use letters, numbers, dots, dashes and underscores, starting with a letter or number.':''
+ return <form onSubmit={e=>{e.preventDefault();if(id&&!problem&&!create.isPending)create.mutate()}}>
+  <label>Topic ID<input data-autofocus value={id} onChange={e=>setId(e.target.value.trim())} placeholder="team-alerts" maxLength={128} autoCapitalize="none" autoCorrect="off" spellCheck={false}/></label>
+  {problem&&<p className="error">{problem}</p>}<FormError error={create.error}/>
+  <button className="primary" disabled={!id||!!problem||create.isPending}>Create topic</button>
+ </form>
+}
+
+function JoinForm({initial,onJoin}:{initial:Invite|null;onJoin:(invite:Invite)=>Promise<void>}){
+ const [link,setLink]=useState('')
+ const [manual,setManual]=useState<Invite>({topic_id:'',access_code:'',group_key:''})
+ const join=useMutation({mutationFn:onJoin})
+ const typed=manual.topic_id&&manual.access_code&&manual.group_key?manual:null
+ const invite=link.trim()?parseInvite(link):typed||initial
+ const field=(name:keyof Invite,label:string,placeholder:string)=><label>{label}<input value={manual[name]} onChange={e=>setManual({...manual,[name]:e.target.value.trim()})} placeholder={placeholder} autoCapitalize="none" autoCorrect="off" spellCheck={false}/></label>
+ return <form onSubmit={e=>{e.preventDefault();if(invite&&!join.isPending)join.mutate(invite)}}>
+  <label>Invite link<input data-autofocus={initial?undefined:''} value={link} onChange={e=>setLink(e.target.value)} placeholder={initial?'Invite loaded':'https://…/#join=…'} autoCapitalize="none" autoCorrect="off" spellCheck={false}/></label>
+  {link.trim()&&!invite&&<p className="error">That is not a gopush invite link.</p>}
+  <details><summary>Type the details instead</summary>{field('topic_id','Topic ID','team-alerts')}{field('access_code','Invite code','One-time code')}{field('group_key','Topic key','Shared by the inviter')}</details>
+  <FormError error={join.error}/>
+  <button className="primary" data-autofocus={initial?'':undefined} disabled={!invite||join.isPending}>{invite?`Join ${invite.topic_id}`:'Join topic'}</button>
+ </form>
+}
+
+function PublishForm({onPublish}:{onPublish:(text:string)=>Promise<void>}){
+ const [text,setText]=useState('')
+ const send=useMutation({mutationFn:()=>onPublish(text)})
+ return <form onSubmit={e=>{e.preventDefault();if(text.trim()&&!send.isPending)send.mutate()}}>
+  <label>Message<textarea data-autofocus value={text} onChange={e=>setText(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey))e.currentTarget.form?.requestSubmit()}}/></label>
+  <FormError error={send.error}/>
+  <button className="primary" disabled={!text.trim()||send.isPending}>Publish</button>
+ </form>
+}
+
+function InvitePanel({onCreate}:{onCreate:()=>Promise<{link:string;expires:string}>}){
+ const [copied,setCopied]=useState('')
+ const create=useMutation({mutationFn:onCreate})
+ if(!create.data)return <><p>Makes a link that lets one device join. It contains the topic key: send it only over a channel you trust.</p><FormError error={create.error}/><button className="primary" disabled={create.isPending} onClick={()=>create.mutate()}>Create invite link</button></>
+ const {link,expires}=create.data
+ return <><label>Invite link<textarea readOnly value={link} onFocus={e=>e.currentTarget.select()}/></label>
+  <p>Single use, expires {new Date(expires).toLocaleString()}. It contains the topic key: send it only over a channel you trust.</p>
+  <button className="primary" onClick={()=>void navigator.clipboard.writeText(link).then(()=>setCopied('Copied')).catch(()=>setCopied('Select the link and copy it'))}>{copied||'Copy link'}</button></>
 }
 const queryClient=new QueryClient()
 const rootRoute=createRootRoute({component:()=> <QueryClientProvider client={queryClient}><Outlet/></QueryClientProvider>})
