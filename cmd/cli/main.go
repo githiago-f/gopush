@@ -130,14 +130,25 @@ func main() {
 			return e
 		}
 		text := args[1]
-		if title, _ := cmd.Flags().GetString("title"); title != "" {
-			b, _ := json.Marshal(map[string]string{"title": title, "body": text})
+		title, _ := cmd.Flags().GetString("title")
+		thread, _ := cmd.Flags().GetString("thread")
+		fields := map[string]any{"title": title, "body": text}
+		if thread != "" {
+			fields["thread"] = thread
+		}
+		if cmd.Flags().Changed("alert") {
+			fields["alert"], _ = cmd.Flags().GetBool("alert")
+		}
+		if title != "" || len(fields) > 2 {
+			b, _ := json.Marshal(fields)
 			text = string(b)
 		}
 		ciphertext := base64.RawURLEncoding.EncodeToString(utilz.EncryptMessage(key, text, ""))
 		return makeClient(i).Publish(args[0], ciphertext)
 	}}
 	message.Flags().String("title", "", "notification title (the message becomes its body)")
+	message.Flags().String("thread", "", "what it is about: replaces the thread's last notification instead of adding one")
+	message.Flags().Bool("alert", false, "true: make a sound even when it updates a thread; false: never make one")
 	inbox := &cobra.Command{Use: "listen TOPIC_ID", Aliases: []string{"inbox"}, Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		i, e := load(args[0])
 		if e != nil {

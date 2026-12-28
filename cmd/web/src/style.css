@@ -51,6 +51,14 @@ button:disabled { opacity: .45; cursor: not-allowed }
 .message h2 { font-size: 16px; line-height: 1.35; margin-bottom: 3px; overflow-wrap: anywhere }
 .message p { font-size: 15px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere }
 .message .meta { margin-top: 6px; color: var(--muted); font-size: 12px }
+.earlier { margin-top: 4px; font-size: 13px; color: var(--muted) }
+.earlier summary { cursor: pointer; width: max-content; padding: 6px 0 }
+.earlier ol { list-style: none; margin: 0; padding: 0 0 0 12px; border-left: 2px solid var(--line) }
+.earlier li { display: flex; gap: 10px; padding: 5px 0 }
+.earlier time { flex: none; font-variant-numeric: tabular-nums }
+.earlier li div { min-width: 0 }
+.earlier b { color: var(--text); font-weight: 600; overflow-wrap: anywhere }
+.message .earlier p { font-size: 13px; line-height: 1.4; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden }
 .message .actions { display: flex; align-items: flex-start; margin: -6px 0 }
 .jump { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 6px; border-radius: 22px; box-shadow: 0 4px 18px #0009; white-space: nowrap }
 .empty { display: grid; align-content: center; justify-items: center; gap: 14px; min-height: 80%; max-width: 360px; text-align: center; color: var(--muted); line-height: 1.55 }

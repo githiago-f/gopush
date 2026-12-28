@@ -36,13 +36,17 @@ async function decrypt(keyText, ciphertext) {
   return new TextDecoder().decode(plain)
 }
 
-// {"title": "...", "body": "..."} messages get a title; anything else is the body
+// {"title", "body", "thread", "alert"} (README, "Messages"); anything else is the body.
+// Keep in step with parseMessage in src/main.tsx.
 function parseMessage(text) {
   try {
     const m = JSON.parse(text)
-    if (m && typeof m === 'object' && typeof m.body === 'string') return { title: typeof m.title === 'string' ? m.title : '', body: m.body }
+    if (m && typeof m === 'object' && typeof m.body === 'string') return {
+      title: typeof m.title === 'string' ? m.title : '', body: m.body,
+      thread: typeof m.thread === 'string' ? m.thread : '', alert: typeof m.alert === 'boolean' ? m.alert : null,
+    }
   } catch {}
-  return { title: '', body: text }
+  return { title: '', body: text, thread: '', alert: null }
 }
 
 // Unread counts, shared with the page (src/main.tsx keeps the same database).
@@ -59,7 +63,7 @@ function openUnreadDB() {
 }
 
 // counts a pushed notification, unless it was already read, and updates the app icon's badge
-async function countUnread(topic, seq) {
+async function countUnread(topic, seq, thread) {
   const db = await openUnreadDB()
   let total = 0
   try {
@@ -67,9 +71,10 @@ async function countUnread(topic, seq) {
       const tx = db.transaction(['unread', 'read'], 'readwrite')
       const unread = tx.objectStore('unread'), read = tx.objectStore('read').get(topic)
       read.onsuccess = () => {
-        if (seq > (read.result || 0)) unread.put({ topic, seq })
-        const count = unread.count()
-        count.onsuccess = () => { total = count.result }
+        if (seq > (read.result || 0)) unread.put({ topic, seq, thread })
+        const all = unread.getAll()
+        // a thread counts once, however many updates it got
+        all.onsuccess = () => { total = new Set(all.result.map(u => JSON.stringify([u.topic, u.thread || u.seq]))).size }
       }
       tx.oncomplete = () => resolve()
       tx.onerror = () => reject(tx.error)
@@ -84,7 +89,7 @@ async function countUnread(topic, seq) {
 }
 
 async function showPush(event) {
-  let topic = '', seq = 0, title = 'gopush', body = 'New notification: open gopush to read it'
+  let topic = '', seq = 0, thread = '', alert = null, title = 'gopush', body = 'New notification: open gopush to read it'
   try {
     const p = event.data ? event.data.json() : {}
     topic = typeof p.topic === 'string' ? p.topic : ''
@@ -95,18 +100,28 @@ async function showPush(event) {
       if (key) {
         const m = parseMessage(await decrypt(key, p.ciphertext))
         if (m.title) title = m.title
-        body = m.body
+        ;({ body, thread, alert } = m)
       }
     }
   } catch {}
-  const counted = topic && seq ? countUnread(topic, seq).catch(() => {}) : null
+  const counted = topic && seq && alert !== false ? countUnread(topic, seq, thread).catch(() => {}) : null
+  // Same tag = same notification: a thread's update takes the place of what it showed before,
+  // without a sound unless it asks for one.
+  const tag = `${topic}:${thread ? `thread:${thread}` : seq}`
+  if (thread) {
+    // pushes can arrive out of order: an older one must not replace a newer one
+    const newer = (await self.registration.getNotifications({ tag }).catch(() => [])).find(n => n.data?.seq > seq)
+    if (newer) { title = newer.title; body = newer.body; seq = newer.data.seq; alert = null }
+  }
   await self.registration.showNotification(title.slice(0, 200), {
     body: body.slice(0, 2000),
-    tag: `${topic}:${seq}`,
+    tag,
+    renotify: alert === true,
+    silent: alert === false,
     icon: '/icons/icon-192.png',
     badge: '/icons/badge-96.png',
     timestamp: Date.now(),
-    data: { url: topic ? `/?topic=${encodeURIComponent(topic)}` : '/' },
+    data: { seq, url: topic ? `/?topic=${encodeURIComponent(topic)}` : '/' },
   })
   await counted
 }

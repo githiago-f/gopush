@@ -45,7 +45,7 @@ The image runs migrations on start, stores the database in `/data/gopush.db`, an
 go run ./cmd/cli create team-alerts
 go run ./cmd/cli invite team-alerts            # or --link: one link to open on the joining device
 go run ./cmd/cli join team-alerts --code INVITE_CODE --key TOPIC_KEY
-go run ./cmd/cli notify team-alerts 'build finished' [--title 'CI']
+go run ./cmd/cli notify team-alerts 'build finished' [--title 'CI'] [--thread build/42] [--alert]
 go run ./cmd/cli listen team-alerts
 ```
 
@@ -65,7 +65,20 @@ The messages of the open topic fill the screen, newest first. The topic list is 
 
 The client receives every topic of the device and counts the unread messages of each: in the topic list, the browser tab (title and icon) and, where the platform has app badges (iPhone, desktop), the installed app's icon. With Web Push on, the service worker keeps counting while the app is closed. A topic is read when its newest messages are on screen.
 
-It is an installable app (manifest + service worker). "Turn on notifications" subscribes the browser to Web Push and registers the subscription for every topic of the device. Invite links (`https://<server>/#join=…`, made by "Invite a device" in the topic options or `gopush invite --link`) carry the invite code and topic key in the URL fragment, which browsers never send to the server; the app removes it from the address bar on load. Messages that are JSON `{"title": "...", "body": "..."}` are shown with a title. Web Push needs a secure context: HTTPS with a certificate the device trusts (or localhost). On iPhone, push works only after "Add to Home Screen" (iOS 16.4+).
+It is an installable app (manifest + service worker). "Turn on notifications" subscribes the browser to Web Push and registers the subscription for every topic of the device. Invite links (`https://<server>/#join=…`, made by "Invite a device" in the topic options or `gopush invite --link`) carry the invite code and topic key in the URL fragment, which browsers never send to the server; the app removes it from the address bar on load. Web Push needs a secure context: HTTPS with a certificate the device trusts (or localhost). On iPhone, push works only after "Add to Home Screen" (iOS 16.4+).
+
+## Messages
+
+What clients encrypt is plain text, or JSON with a `body`:
+
+| key | |
+|---|---|
+| `title` | shown above the body |
+| `thread` | what the message is about, e.g. `task/T-14`. In a topic, messages with the same thread are one notification: the newest takes the place of the one before, on the lock screen and in the app (which keeps the earlier ones folded under it), and they count as one unread |
+| `alert` | when it updates a thread already on screen: `true` makes a sound again, left out does not. `false` never makes one and does not count as unread |
+
+Threads are made by the clients. The server stores every message as before and cannot see them.
+Pinning, deleting and clearing apply to the whole thread.
 
 ## API signing
 

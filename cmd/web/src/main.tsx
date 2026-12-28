@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider, useMutation } from '@tanstack/react-query'
 import { createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
@@ -40,21 +40,26 @@ async function msgTx<T>(mode:IDBTransactionMode,run:(st:IDBObjectStore)=>IDBRequ
 // a message received again (SSE replay) keeps its pin
 const saveMessage=(m:StoredMessage)=>msgTx('readwrite',st=>{const r=st.get([m.topic_id,m.sequence]);r.onsuccess=()=>{const old=r.result as StoredMessage|undefined;st.put(old?.id===m.id&&old.pinned_at?{...m,pinned_at:old.pinned_at}:m)}})
 const setPinned=(topic:string,sequence:number,pinned:boolean)=>msgTx('readwrite',st=>{const r=st.get([topic,sequence]);r.onsuccess=()=>{const {pinned_at:_,...m}=(r.result||{}) as StoredMessage;if(r.result)st.put(pinned?{...m,pinned_at:new Date().toISOString()}:m)}})
-const loadPinned=async()=>((await msgTx<StoredMessage[]>('readonly',st=>st.getAll()))||[]).filter(m=>m.pinned_at)
+// every message of the topics that have a pinned one: a pin keeps the whole thread
+const loadPinnedTopics=async()=>{const all=(await msgTx<StoredMessage[]>('readonly',st=>st.getAll()))||[],topics=new Set(all.filter(m=>m.pinned_at).map(m=>m.topic_id));return all.filter(m=>topics.has(m.topic_id))}
 const loadMessages=async(topic:string)=>((await msgTx<StoredMessage[]>('readonly',st=>st.index('topic').getAll(topic)))||[]).sort((a,b)=>a.sequence-b.sequence)
-const deleteMessage=(topic:string,sequence:number)=>msgTx('readwrite',st=>{st.delete([topic,sequence])})
-// null: everything; a topic: all but its pinned messages
-const clearMessages=(topic:string|null)=>msgTx('readwrite',st=>{if(topic===null){st.clear();return}const r=st.index('topic').openCursor(IDBKeyRange.only(topic));r.onsuccess=()=>{const c=r.result;if(c){if(!(c.value as StoredMessage).pinned_at)c.delete();c.continue()}}})
+const deleteMessages=(messages:StoredMessage[])=>msgTx('readwrite',st=>{for(const m of messages)st.delete([m.topic_id,m.sequence])})
+const clearMessages=()=>msgTx('readwrite',st=>{st.clear()})
 
 // Unread notifications are counted in IndexedDB, shared with the service worker, which adds
 // the ones pushed while the app is closed. Keyed by topic and sequence, so one seen by both
-// counts once; "read" holds the last sequence read in each topic. Keep in step with sw.js.
+// counts once, and so does a thread however many updates it got; "read" holds the last
+// sequence read in each topic. Keep in step with sw.js.
 function openUnreadDB():Promise<IDBDatabase>{return new Promise((resolve,reject)=>{const r=indexedDB.open('gopush-unread',1);r.onupgradeneeded=()=>{r.result.createObjectStore('unread',{keyPath:['topic','seq']});r.result.createObjectStore('read')};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}
 async function unreadTx<T>(mode:IDBTransactionMode,run:(unread:IDBObjectStore,read:IDBObjectStore)=>IDBRequest<T>|void):Promise<T|undefined>{const db=await openUnreadDB();try{return await new Promise<T|undefined>((resolve,reject)=>{const tx=db.transaction(['unread','read'],mode);const req=run(tx.objectStore('unread'),tx.objectStore('read'));tx.oncomplete=()=>resolve(req?req.result:undefined);tx.onerror=()=>reject(tx.error)})}finally{db.close()}}
-const addUnread=(topic:string,seq:number)=>unreadTx('readwrite',(unread,read)=>{const r=read.get(topic);r.onsuccess=()=>{if(seq>(r.result||0))unread.put({topic,seq})}})
+const addUnread=(topic:string,seq:number,thread:string)=>unreadTx('readwrite',(unread,read)=>{const r=read.get(topic);r.onsuccess=()=>{if(seq>(r.result||0))unread.put({topic,seq,thread})}})
 const markRead=(topic:string,upTo:number)=>unreadTx('readwrite',(unread,read)=>{const r=read.get(topic);r.onsuccess=()=>{read.put(Math.max(upTo,r.result||0),topic);unread.delete(IDBKeyRange.bound([topic,0],[topic,upTo]))}})
 const clearUnread=()=>unreadTx('readwrite',(unread,read)=>{unread.clear();read.clear()})
-async function unreadCounts(){const counts:Record<string,number>={};for(const u of (await unreadTx<{topic:string}[]>('readonly',unread=>unread.getAll()))||[])counts[u.topic]=(counts[u.topic]||0)+1;return counts}
+async function unreadCounts(){
+ const seen:Record<string,Set<string|number>>={}
+ for(const u of (await unreadTx<{topic:string;seq:number;thread?:string}[]>('readonly',unread=>unread.getAll()))||[])(seen[u.topic]??=new Set()).add(u.thread||u.seq)
+ return Object.fromEntries(Object.entries(seen).map(([topic,threads])=>[topic,threads.size]))
+}
 const unreadChannel='BroadcastChannel' in window?new BroadcastChannel('gopush-unread'):null // other tabs and the service worker
 const countText=(n:number)=>n>99?'99+':String(n)
 // The count goes on the installed app's icon, the tab title and the tab icon.
@@ -102,7 +107,12 @@ async function openEvents(topic:string,identity:Identity,after:number,signal:Abo
 }
 async function encrypt(keyText:string,text:string){const key=await crypto.subtle.importKey('raw',unb64(keyText),{name:'AES-GCM'},false,['encrypt']);const nonce=crypto.getRandomValues(new Uint8Array(12));const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce},key,enc.encode(text));const bytes=new Uint8Array(nonce.length+cipher.byteLength);bytes.set(nonce);bytes.set(new Uint8Array(cipher),nonce.length);return b64url(bytes)}
 async function decrypt(keyText:string,text:string){const bytes=unb64(text);const key=await crypto.subtle.importKey('raw',unb64(keyText),{name:'AES-GCM'},false,['decrypt']);const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.slice(0,12)},key,bytes.slice(12));return dec.decode(plain)}
-function parseMessage(text:string):{title:string;body:string}{try{const m=JSON.parse(text);if(m&&typeof m==='object'&&typeof m.body==='string')return {title:typeof m.title==='string'?m.title:'',body:m.body}}catch{}return {title:'',body:text}}
+// {"title","body","thread","alert"} (README, "Messages"); anything else is the body. Keep in step with sw.js.
+type Content={title:string;body:string;thread:string;alert:boolean|null}
+function parseMessage(text:string):Content{
+ try{const m=JSON.parse(text);if(m&&typeof m==='object'&&typeof m.body==='string')return {title:typeof m.title==='string'?m.title:'',body:m.body,thread:typeof m.thread==='string'?m.thread:'',alert:typeof m.alert==='boolean'?m.alert:null}}catch{}
+ return {title:'',body:text,thread:'',alert:null}
+}
 
 // Receives one topic until aborted: stores each message, moves the topic's cursor, then reports it.
 type StreamState='connecting'|'live'|'reconnecting'|'revoked'
@@ -200,17 +210,29 @@ const startInvite=pendingInvite()
 const startTopic=new URLSearchParams(location.search).get('topic')||''
 
 type Panel='topics'|'create'|'join'|'publish'|'options'|'invite'|'certificate'|null
-type Shown = StoredMessage & {plaintext:string}
+type Shown = StoredMessage & Content
+type Thread = { key:string; latest:Shown; earlier:Shown[]; pinned:boolean } // earlier: newest first
 const topicKeyName='gopush.topic' // last opened topic
 const topicPattern=/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
-const decryptAll=(messages:StoredMessage[],keys:Record<string,string>):Promise<Shown[]>=>Promise.all(messages.map(async m=>({...m,plaintext:await decrypt(keys[m.topic_id]||'',m.ciphertext).catch(()=>'[cannot decrypt]')})))
-const idOf=(m:StoredMessage)=>`${m.topic_id}:${m.sequence}`
+const decryptAll=(messages:StoredMessage[],keys:Record<string,string>):Promise<Shown[]>=>Promise.all(messages.map(async m=>({...m,...parseMessage(await decrypt(keys[m.topic_id]||'',m.ciphertext).catch(()=>'[cannot decrypt]'))})))
+const threadOf=(m:Shown)=>`${m.topic_id}:${m.thread?`thread:${m.thread}`:m.sequence}`
+// One entry per thread, the most recently updated first; a message without a thread is one by itself.
+function foldThreads(messages:Shown[]):Thread[]{
+ const threads=new Map<string,Shown[]>()
+ for(const m of messages){const key=threadOf(m),of=threads.get(key);if(of)of.push(m);else threads.set(key,[m])}
+ return [...threads].map(([key,of])=>{
+  const [latest,...earlier]=of.sort((a,b)=>b.sequence-a.sequence)
+  return {key,latest,earlier,pinned:of.some(m=>m.pinned_at)}
+ }).sort((a,b)=>a.latest.topic_id===b.latest.topic_id?b.latest.sequence-a.latest.sequence:b.latest.created_at.localeCompare(a.latest.created_at))
+}
 function dayLabel(iso:string){
  const d=new Date(iso),today=new Date(),yesterday=new Date();yesterday.setDate(today.getDate()-1)
  if(d.toDateString()===today.toDateString())return 'Today'
  if(d.toDateString()===yesterday.toDateString())return 'Yesterday'
  return d.toLocaleDateString(undefined,{weekday:'short',day:'numeric',month:'short',...(d.getFullYear()!==today.getFullYear()?{year:'numeric'}:{})})
 }
+const clock=(iso:string)=>new Date(iso).toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit'})
+const when=(iso:string)=>new Date(iso).toDateString()===new Date().toDateString()?clock(iso):`${dayLabel(iso)} ${clock(iso)}`
 function firstTopic(){
  const topics=Object.keys(getIdentity()?.topics||{})
  return [startTopic,localStorage.getItem(topicKeyName)||''].find(t=>topics.includes(t))||topics[0]||''
@@ -224,7 +246,7 @@ function App(){
  const [notice,setNotice]=useState('')
  const [connections,setConnections]=useState<Record<string,StreamState>>({})
  const [messages,setMessages]=useState<Shown[]|null>(null) // of the open topic; null while loading
- const [pins,setPins]=useState<Shown[]>([]) // of every topic
+ const [pins,setPins]=useState<Thread[]>([]) // of every topic
  const [unread,setUnread]=useState<Record<string,number>>({}) // by topic
  const [atNewest,setAtNewest]=useState(true)
  const [visible,setVisible]=useState(!document.hidden)
@@ -232,6 +254,7 @@ function App(){
  const [certProblem,setCertProblem]=useState(false)
  const feed=useRef<HTMLDivElement>(null)
  const openedTopic=useRef(topic)
+ const pinnedKeys=useRef(new Set<string>())
  const topics=Object.keys(identity?.topics||{}), topicList=topics.join(',')
  const activeKey=identity?.topics[topic]||''
  const connection=connections[topic]||'connecting'
@@ -243,7 +266,10 @@ function App(){
  useEffect(()=>{if(!notice)return;const t=setTimeout(()=>setNotice(''),8000);return()=>clearTimeout(t)},[notice])
  // keep the server's subscriptions and the worker's keys current on every visit
  useEffect(()=>{if(identity&&pushSupported&&Notification.permission==='granted')enablePush(identity,false).then(()=>setPushState('granted')).catch(fail)},[identity?.privateKey,topicList])
- const reloadPins=async()=>setPins((await decryptAll(await loadPinned(),getIdentity()?.topics||{})).sort((a,b)=>b.created_at.localeCompare(a.created_at)))
+ const reloadPins=async()=>{
+  const threads=foldThreads(await decryptAll(await loadPinnedTopics(),getIdentity()?.topics||{})).filter(t=>t.pinned)
+  pinnedKeys.current=new Set(threads.map(t=>t.key));setPins(threads)
+ }
  useEffect(()=>{void reloadPins().catch(()=>{})},[topicList])
  useEffect(()=>{setAtNewest(true);feed.current?.scrollTo(0,0)},[topic,pinnedOnly])
 
@@ -266,8 +292,9 @@ function App(){
   for(const id of streamed.split(',').filter(Boolean))void streamTopic(id,identity,controller.signal,
    state=>{if(controller.signal.aborted)return;setConnections(c=>({...c,[id]:state}));if(state==='revoked')setNotice(`This device was revoked from ${id}`)},
    async m=>{
-    if(m.sender_device_id!==deviceFor(identity,id)){await addUnread(id,m.sequence).catch(()=>{});unreadChannel?.postMessage('');await reloadUnread()}
     const [shown]=await decryptAll([m],identity.topics)
+    if(m.sender_device_id!==deviceFor(identity,id)&&shown.alert!==false){await addUnread(id,m.sequence,shown.thread).catch(()=>{});unreadChannel?.postMessage('');await reloadUnread()}
+    if(pinnedKeys.current.has(threadOf(shown)))await reloadPins().catch(()=>{})
     if(openedTopic.current===id)setMessages(previous=>previous?.some(p=>p.sequence===m.sequence)?previous:[...previous||[],shown])
    })
   return()=>{controller.abort();setConnections({})}
@@ -318,24 +345,32 @@ function App(){
  const doUnpush=useMutation({mutationFn:async()=>{await disablePush(identity);setPushState('default');setNotice('Notifications off on this device')},onError:fail})
  const reset=async()=>{
   if(!confirm('Forget this device? Its keys and kept messages, pinned ones too, are deleted from this browser and it leaves every topic.'))return
-  await disablePush(identity).catch(()=>{});localStorage.removeItem(stateKey);localStorage.removeItem(topicKeyName);await syncTopicKeys(null).catch(()=>{});await clearMessages(null).catch(()=>{});await clearUnread().catch(()=>{})
+  await disablePush(identity).catch(()=>{});localStorage.removeItem(stateKey);localStorage.removeItem(topicKeyName);await syncTopicKeys(null).catch(()=>{});await clearMessages().catch(()=>{});await clearUnread().catch(()=>{})
   setPins([]);setUnread({});setPinnedOnly(false);setIdentity(null);setTopic('');close();setNotice('Local identity cleared')
  }
 
- const pinnedIds=new Set(pins.map(idOf))
- const togglePin=async(m:Shown)=>{try{await setPinned(m.topic_id,m.sequence,!pinnedIds.has(idOf(m)));await reloadPins()}catch(e){fail(e)}}
- const remove=async(m:Shown)=>{
-  if(pinnedIds.has(idOf(m))&&!confirm('This message is pinned. Delete it from this device?'))return
-  try{await deleteMessage(m.topic_id,m.sequence);setMessages(p=>p&&p.filter(x=>idOf(x)!==idOf(m)));await reloadPins()}catch(e){fail(e)}
+ const threads=useMemo(()=>foldThreads(messages||[]),[messages])
+ const pinnedNow=new Set(pins.map(t=>t.key))
+ const togglePin=async(t:Thread)=>{
+  try{
+   if(pinnedNow.has(t.key)){for(const m of pins.filter(p=>p.key===t.key).flatMap(p=>[p.latest,...p.earlier]))if(m.pinned_at)await setPinned(m.topic_id,m.sequence,false)}
+   else await setPinned(t.latest.topic_id,t.latest.sequence,true)
+   await reloadPins()
+  }catch(e){fail(e)}
  }
- const clearable=(messages||[]).filter(m=>!pinnedIds.has(idOf(m))).length
+ const removeAll=async(list:Thread[])=>{
+  const gone=list.flatMap(t=>[t.latest,...t.earlier]),ids=new Set(gone.map(m=>m.id))
+  await deleteMessages(gone);setMessages(p=>p&&p.filter(m=>!ids.has(m.id)));await reloadPins()
+ }
+ const remove=(t:Thread)=>{if(!pinnedNow.has(t.key)||confirm('This message is pinned. Delete it from this device?'))void removeAll([t]).catch(fail)}
+ const clearable=threads.filter(t=>!pinnedNow.has(t.key))
  const clear=async()=>{
-  if(!confirm(`Delete ${clearable} kept messages of “${topic}” from this device? Pinned messages stay.`))return
-  try{await clearMessages(topic);setMessages(await decryptAll(await loadMessages(topic),{[topic]:activeKey}));close()}catch(e){fail(e)}
+  if(!confirm(`Delete ${clearable.length} kept messages of “${topic}” from this device? Pinned messages stay.`))return
+  try{await removeAll(clearable);close()}catch(e){fail(e)}
  }
 
  const here=unread[topic]||0, elsewhere=totalUnread-here
- const shown=pinnedOnly?pins:[...messages||[]].reverse()
+ const shown=pinnedOnly?pins:threads
  const pushHint=pushState==='unsupported'?(isIOS&&!standalone?'On iPhone, add gopush to the Home Screen (Share → Add to Home Screen) and open it from there to get notifications.':'This browser cannot receive push notifications.'):pushState==='denied'?'Notifications are blocked for this site: allow them in the browser or app settings.':''
  const status={connecting:'Connecting…',live:'Live',reconnecting:'Reconnecting…',revoked:'Device revoked'}[connection]
  const pushButton=(className:string)=><button className={className} disabled={doPush.isPending} onClick={()=>{close();doPush.mutate()}}><Icon name="bell"/><span>Turn on notifications</span></button>
@@ -355,14 +390,17 @@ function App(){
     {topics.length===0?<div className="empty"><h2>No topics yet</h2><p>Start a topic, or join one with an invite link from another device.</p><button className="primary" onClick={()=>setPanel('create')}>New topic</button><button className="secondary" onClick={()=>setPanel('join')}>Join with an invite</button></div>
     :pinnedOnly&&shown.length===0?<div className="empty"><h2>Nothing pinned</h2><p>Pin a message to keep it here. Pins stay on this device only.</p></div>
     :!pinnedOnly&&messages?.length===0?<div className="empty"><h2>No messages</h2><p>New ones appear here and stay on this device until you delete them.</p>{pushState==='default'&&pushButton('secondary row-button')}</div>
-    :shown.map((m,index)=>{
-     const {title,body}=parseMessage(m.plaintext),day=dayLabel(m.created_at),pinned=pinnedIds.has(idOf(m))
+    :shown.map((t,index)=>{
+     const m=t.latest,{title,body}=m,day=dayLabel(m.created_at),pinned=pinnedNow.has(t.key)
      const own=!!identity&&m.sender_device_id===deviceFor(identity,m.topic_id)
-     return <React.Fragment key={idOf(m)}>
-      {(index===0||dayLabel(shown[index-1].created_at)!==day)&&<div className="day">{day}</div>}
+     return <React.Fragment key={t.key}>
+      {(index===0||dayLabel(shown[index-1].latest.created_at)!==day)&&<div className="day">{day}</div>}
       <article className={pinned?'message pinned':'message'}>
-       <div className="text">{title&&<h2>{title}</h2>}<p>{body}</p><div className="meta">{pinnedOnly&&`${m.topic_id} · `}<time dateTime={m.created_at} title={new Date(m.created_at).toLocaleString()}>{new Date(m.created_at).toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit'})}</time>{own&&' · sent from this device'}</div></div>
-       <div className="actions"><button className="icon" aria-label="Pin message" aria-pressed={pinned} onClick={()=>void togglePin(m)}><Icon name="pin"/></button><button className="icon" aria-label="Delete message from this device" onClick={()=>void remove(m)}><Icon name="trash"/></button></div>
+       <div className="text">{title&&<h2>{title}</h2>}<p>{body}</p><div className="meta">{pinnedOnly&&`${m.topic_id} · `}<time dateTime={m.created_at} title={new Date(m.created_at).toLocaleString()}>{clock(m.created_at)}</time>{own&&' · sent from this device'}</div>
+        {t.earlier.length>0&&<details className="earlier"><summary>{t.earlier.length===1?'1 earlier update':`${t.earlier.length} earlier updates`}</summary>
+         <ol>{t.earlier.map(e=><li key={e.id}><time dateTime={e.created_at}>{when(e.created_at)}</time><div>{e.title&&<b>{e.title}</b>}<p>{e.body}</p></div></li>)}</ol>
+        </details>}</div>
+       <div className="actions"><button className="icon" aria-label="Pin message" aria-pressed={pinned} onClick={()=>void togglePin(t)}><Icon name="pin"/></button><button className="icon" aria-label="Delete message from this device" onClick={()=>remove(t)}><Icon name="trash"/></button></div>
       </article>
      </React.Fragment>})}
    </main>
@@ -389,7 +427,7 @@ function App(){
   {panel==='options'&&<Dialog label={topic} onClose={close}>
    <p>Device <code>{identity&&deviceFor(identity,topic)}</code></p>
    <div><button className="row-button" onClick={()=>setPanel('invite')}><Icon name="link"/><span>Invite a device</span></button>
-   <button className="row-button danger" disabled={clearable===0} onClick={()=>void clear()}><Icon name="trash"/><span>Clear messages, keep pinned</span></button></div>
+   <button className="row-button danger" disabled={clearable.length===0} onClick={()=>void clear()}><Icon name="trash"/><span>Clear messages, keep pinned</span></button></div>
   </Dialog>}
   {panel==='invite'&&<Dialog label={`Invite to ${topic}`} onClose={close}><InvitePanel onCreate={createInvite}/></Dialog>}
   {panel==='certificate'&&<Dialog label="Install the lab certificate" onClose={close}><p>Without it the browser will not install gopush as an app or turn on notifications. Download <a href={`http://${location.hostname}/lab-push-ca.crt`}>the lab certificate</a> and install it as a CA certificate (Android: Settings › Security › Install from storage › CA certificate; Windows without admin: <code>certutil -user -addstore Root lab-push-ca.crt</code>), check its SHA-256 fingerprint, then reopen this page.</p></Dialog>}
